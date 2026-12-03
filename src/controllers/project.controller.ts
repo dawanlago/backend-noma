@@ -1,0 +1,500 @@
+import type { NextFunction, Request, Response } from "express";
+import { isValidObjectId, Types } from "mongoose";
+import Company from "../models/Company";
+import Contact from "../models/Contact";
+import Lead from "../models/Lead";
+import Project, { PROJECT_STATUSES, type IProject, type ProjectStatus } from "../models/Project";
+import ProjectTemplate, { DEFAULT_PROJECT_PHASES, type IProjectTemplatePhase } from "../models/ProjectTemplate";
+import Task, { type ITask } from "../models/Task";
+import ToolDocument from "../models/ToolDocument";
+import User from "../models/User";
+import { notify } from "../lib/notifications";
+import { removeEvent, syncTask } from "../lib/googleCalendar";
+import { projectScope, seesAllProjects } from "../lib/projectAccess";
+import { clampPercent, countTasks, progressFromCounts, type TaskCounts } from "../lib/projectProgress";
+
+const OBJECT_ID = /^[a-f0-9]{24}$/;
+
+function idOrUndefined(value: unknown) {
+  return typeof value === "string" && OBJECT_ID.test(value) ? new Types.ObjectId(value) : undefined;
+}
+
+function dateOnly(value: unknown) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : "";
+}
+
+function today() {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+}
+
+function notFound(res: Response) {
+  res.status(404).json({ error: "Projeto não encontrado." });
+}
+
+/** Etapas padrão da empresa (ou as do sistema, se ninguém editou). */
+async function templatePhases(): Promise<IProjectTemplatePhase[]> {
+  const template = await ProjectTemplate.findOne().lean();
+  return template?.phases?.length ? template.phases.map((phase) => ({ name: phase.name, weight: phase.weight })) : DEFAULT_PROJECT_PHASES;
+}
+
+function sanitizePhases(value: unknown, current?: IProject["phases"]) {
+  if (!Array.isArray(value)) return null;
+  const known = new Set((current || []).map((phase) => String(phase._id)));
+  return value
+    .filter((item) => item && typeof item === "object" && typeof (item as { name?: unknown }).name === "string" && (item as { name: string }).name.trim())
+    .slice(0, 30)
+    .map((item) => {
+      const phase = item as Record<string, unknown>;
+      const id = typeof phase._id === "string" && known.has(phase._id) ? phase._id : undefined;
+      return {
+        ...(id ? { _id: new Types.ObjectId(id) } : {}),
+        name: String(phase.name).trim().slice(0, 80),
+        weight: Math.min(1000, Math.max(0, Number(phase.weight) || 0)),
+        manualProgress: Math.round(clampPercent(phase.manualProgress)),
+      };
+    });
+}
+
+/** Nome do cliente a partir do contato/empresa escolhidos. */
+async function clientNameFor(contactId?: Types.ObjectId, companyId?: Types.ObjectId) {
+  const [contact, company] = await Promise.all([
+    contactId ? Contact.findById(contactId).select("name").lean() : null,
+    companyId ? Company.findById(companyId).select("name").lean() : null,
+  ]);
+  return company?.name || contact?.name || "";
+}
+
+/** Aplica o corpo da requisição (criação e edição). */
+async function applyBody(req: Request, project: IProject, body: Record<string, unknown>) {
+  if (typeof body.name === "string" && body.name.trim()) project.name = body.name.trim();
+  if (typeof body.notes === "string") project.notes = body.notes;
+  if (typeof body.status === "string" && PROJECT_STATUSES.includes(body.status as ProjectStatus)) project.status = body.status as ProjectStatus;
+  if (body.startDate !== undefined) project.startDate = dateOnly(body.startDate);
+  if (body.dueDate !== undefined) project.dueDate = dateOnly(body.dueDate);
+  if (body.value !== undefined) project.value = Math.max(0, Math.round((Number(body.value) || 0) * 100) / 100);
+  if (body.supervisorId !== undefined) project.supervisorId = idOrUndefined(body.supervisorId);
+  // Trocar o responsável: quem vê só os próprios projetos não passa o projeto para outra pessoa.
+  if (body.ownerId !== undefined && seesAllProjects(req)) {
+    const ownerId = idOrUndefined(body.ownerId);
+    if (ownerId) project.ownerId = ownerId;
+  }
+  for (const key of ["leadId", "proposalId", "briefingId"] as const) {
+    if (body[key] !== undefined) project[key] = idOrUndefined(body[key]);
+  }
+  let clientChanged = false;
+  for (const key of ["contactId", "companyId"] as const) {
+    if (body[key] !== undefined) {
+      project[key] = idOrUndefined(body[key]);
+      clientChanged = true;
+    }
+  }
+  if (typeof body.clientName === "string") project.clientName = body.clientName.trim();
+  else if (clientChanged) project.clientName = await clientNameFor(project.contactId, project.companyId);
+  const phases = sanitizePhases(body.phases, project.phases);
+  if (phases) project.set("phases", phases);
+}
+
+/** Contagem de tarefas por projeto e etapa, num único aggregate. */
+async function taskCounts(projectIds: Types.ObjectId[]) {
+  const rows = await Task.aggregate<{ _id: { projectId: Types.ObjectId; phaseId?: Types.ObjectId }; total: number; done: number }>([
+    { $match: { projectId: { $in: projectIds } } },
+    {
+      $group: {
+        _id: { projectId: "$projectId", phaseId: "$phaseId" },
+        total: { $sum: 1 },
+        done: { $sum: { $cond: ["$done", 1, 0] } },
+      },
+    },
+  ]);
+  const byProject = new Map<string, TaskCounts>();
+  for (const row of rows) {
+    const key = String(row._id.projectId);
+    const counts = byProject.get(key) || new Map();
+    counts.set(row._id.phaseId ? String(row._id.phaseId) : "", { total: row.total, done: row.done });
+    byProject.set(key, counts);
+  }
+  return byProject;
+}
+
+interface LeanProject {
+  _id: Types.ObjectId;
+  ownerId: Types.ObjectId;
+  supervisorId?: Types.ObjectId;
+  status: ProjectStatus;
+  dueDate: string;
+  phases: { _id: Types.ObjectId; weight: number; manualProgress: number }[];
+  [key: string]: unknown;
+}
+
+/** Nomes do responsável/supervisor, progresso e atraso, como o frontend espera. */
+async function decorate(projects: LeanProject[], counts?: Map<string, TaskCounts>) {
+  const userIds = [...new Set(projects.flatMap((project) => [project.ownerId, project.supervisorId]).filter(Boolean).map(String))];
+  const users = userIds.length ? await User.find({ _id: { $in: userIds } }).select("name avatarUrl").lean() : [];
+  const byId = new Map(users.map((user) => [String(user._id), user]));
+  const taskMap = counts || (await taskCounts(projects.map((project) => project._id)));
+  const now = today();
+  return projects.map((project) => {
+    const owner = byId.get(String(project.ownerId));
+    const supervisor = project.supervisorId ? byId.get(String(project.supervisorId)) : undefined;
+    const progress = progressFromCounts(project.phases || [], taskMap.get(String(project._id)) || new Map(), {
+      completed: project.status === "concluido",
+    });
+    const active = project.status !== "concluido" && project.status !== "cancelado";
+    return {
+      ...project,
+      ownerName: owner?.name || "",
+      ownerAvatar: owner?.avatarUrl || "",
+      supervisorName: supervisor?.name || "",
+      supervisorAvatar: supervisor?.avatarUrl || "",
+      progress,
+      late: Boolean(active && project.dueDate && project.dueDate < now),
+    };
+  });
+}
+
+/** GET /projects?status=active|<status>&ownerId=&q= */
+export async function listProjects(req: Request, res: Response, next: NextFunction) {
+  try {
+    const filter: Record<string, unknown> = { ...projectScope(req) };
+    const status = typeof req.query.status === "string" ? req.query.status : "";
+    if (status === "active") filter.status = { $in: ["planejamento", "em_andamento", "pausado"] };
+    else if (PROJECT_STATUSES.includes(status as ProjectStatus)) filter.status = status;
+    if (typeof req.query.ownerId === "string" && isValidObjectId(req.query.ownerId) && seesAllProjects(req)) {
+      filter.$and = [{ $or: [{ ownerId: req.query.ownerId }, { supervisorId: req.query.ownerId }] }];
+    }
+    if (typeof req.query.leadId === "string" && isValidObjectId(req.query.leadId)) filter.leadId = req.query.leadId;
+    const docs = (await Project.find(filter).sort({ dueDate: 1, createdAt: -1 }).limit(1000).lean()) as unknown as LeanProject[];
+    res.json({ data: await decorate(docs) });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function findProject(req: Request) {
+  if (!isValidObjectId(req.params.id)) return null;
+  return Project.findOne({ _id: req.params.id, ...projectScope(req) });
+}
+
+async function withTaskNames<T extends { ownerId?: unknown }>(tasks: T[]) {
+  const ids = [...new Set(tasks.map((task) => String(task.ownerId)).filter((id) => isValidObjectId(id)))];
+  const users = ids.length ? await User.find({ _id: { $in: ids } }).select("name avatarUrl").lean() : [];
+  const byId = new Map(users.map((user) => [String(user._id), user]));
+  return tasks.map((task) => ({
+    ...task,
+    ownerName: byId.get(String(task.ownerId))?.name || "",
+    ownerAvatar: byId.get(String(task.ownerId))?.avatarUrl || "",
+  }));
+}
+
+/** Projeto completo: progresso, demandas e títulos dos documentos ligados. */
+async function detail(project: IProject) {
+  const tasks = await Task.find({ projectId: project._id }).sort({ done: 1, dueDate: 1, createdAt: 1 }).lean();
+  const counts = new Map([[String(project._id), countTasks(tasks)]]);
+  const [decorated] = await decorate([project.toObject() as unknown as LeanProject], counts);
+  const [proposal, briefing, lead] = await Promise.all([
+    project.proposalId ? ToolDocument.findOne({ _id: project.proposalId, tool: "proposal" }).select("title updatedAt").lean() : null,
+    project.briefingId ? ToolDocument.findOne({ _id: project.briefingId, tool: "briefing" }).select("title updatedAt").lean() : null,
+    project.leadId ? Lead.findById(project.leadId).select("name status").lean() : null,
+  ]);
+  return {
+    ...decorated,
+    tasks: await withTaskNames(tasks),
+    proposal: proposal ? { _id: String(proposal._id), title: proposal.title, updatedAt: proposal.updatedAt } : null,
+    briefing: briefing ? { _id: String(briefing._id), title: briefing.title, updatedAt: briefing.updatedAt } : null,
+    lead: lead ? { _id: String(lead._id), name: lead.name, status: lead.status } : null,
+  };
+}
+
+export async function getProject(req: Request, res: Response, next: NextFunction) {
+  try {
+    const project = await findProject(req);
+    if (!project) return notFound(res);
+    res.json({ data: await detail(project) });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function createProject(req: Request, res: Response, next: NextFunction) {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.name !== "string" || !body.name.trim()) {
+      res.status(400).json({ error: "Informe o nome do projeto." });
+      return;
+    }
+    const project = new Project({ ownerId: req.user!._id, createdBy: req.user!._id });
+    await applyBody(req, project, body);
+    if (!Array.isArray(body.phases)) project.set("phases", (await templatePhases()).map((phase) => ({ ...phase, manualProgress: 0 })));
+    await project.save();
+    await notifySupervisor(req, project, undefined);
+    res.status(201).json({ data: await detail(project) });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function notifySupervisor(req: Request, project: IProject, previous: string | undefined) {
+  const supervisor = project.supervisorId ? String(project.supervisorId) : "";
+  if (!supervisor || supervisor === previous || supervisor === String(req.user!._id)) return;
+  await notify([supervisor], {
+    type: "project_supervisor",
+    title: `Você supervisiona o projeto "${project.name}"`,
+    body: `Definido por ${req.user!.name}.`,
+    link: `/projetos/${project._id}`,
+  });
+}
+
+export async function updateProject(req: Request, res: Response, next: NextFunction) {
+  try {
+    const project = await findProject(req);
+    if (!project) return notFound(res);
+    const previousSupervisor = project.supervisorId ? String(project.supervisorId) : undefined;
+    const previousOwner = String(project.ownerId);
+    const previousPhases = new Set(project.phases.map((phase) => String(phase._id)));
+    await applyBody(req, project, (req.body || {}) as Record<string, unknown>);
+    await project.save();
+    // Etapa removida: as demandas dela ficam sem etapa (não se perdem).
+    const kept = new Set(project.phases.map((phase) => String(phase._id)));
+    const removed = [...previousPhases].filter((id) => !kept.has(id));
+    if (removed.length) await Task.updateMany({ projectId: project._id, phaseId: { $in: removed } }, { $unset: { phaseId: 1 } });
+    await notifySupervisor(req, project, previousSupervisor);
+    if (String(project.ownerId) !== previousOwner && String(project.ownerId) !== String(req.user!._id)) {
+      await notify([project.ownerId], {
+        type: "project_assigned",
+        title: `Você é o responsável pelo projeto "${project.name}"`,
+        body: `Passado por ${req.user!.name}.`,
+        link: `/projetos/${project._id}`,
+      });
+    }
+    res.json({ data: await detail(project) });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Excluir o projeto não apaga as demandas: elas continuam nas Atividades, sem projeto. */
+export async function deleteProject(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!isValidObjectId(req.params.id)) return notFound(res);
+    const project = await Project.findOneAndDelete({ _id: req.params.id, ...projectScope(req) });
+    if (!project) return notFound(res);
+    await Task.updateMany({ projectId: project._id }, { $unset: { projectId: 1, phaseId: 1 } });
+    res.status(204).send();
+  } catch (error) {
+    next(error);
+  }
+}
+
+function escapeRegex(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Briefing ligado à negociação: o que tem `data.leadId`, senão o do mesmo cliente. */
+async function briefingForLead(leadId: Types.ObjectId, names: string[]) {
+  const byLead = await ToolDocument.findOne({ tool: "briefing", "data.leadId": String(leadId) }).sort({ updatedAt: -1 }).select("_id").lean();
+  if (byLead) return byLead._id;
+  const clean = names.map((name) => name.trim()).filter(Boolean);
+  if (!clean.length) return undefined;
+  const byClient = await ToolDocument.findOne({
+    tool: "briefing",
+    "data.client.clientName": { $in: clean.map((name) => new RegExp(`^${escapeRegex(name)}$`, "i")) },
+  })
+    .sort({ updatedAt: -1 })
+    .select("_id")
+    .lean();
+  return byClient?._id;
+}
+
+/** Negociação que o usuário pode abrir (pelo nível no CRM; quem vê todos os projetos também). */
+function leadScope(req: Request): Record<string, unknown> {
+  const level = req.access?.levels.crm;
+  if (level === "all" || seesAllProjects(req)) return {};
+  return { ownerId: req.user!._id };
+}
+
+/** POST /projects/from-lead/:leadId — cria o projeto da negociação (ou devolve o que já existe). */
+export async function createFromLead(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!isValidObjectId(req.params.leadId)) {
+      res.status(404).json({ error: "Negociação não encontrada." });
+      return;
+    }
+    const lead = await Lead.findOne({ _id: req.params.leadId, ...leadScope(req) });
+    if (!lead) {
+      res.status(404).json({ error: "Negociação não encontrada." });
+      return;
+    }
+    const existing = await Project.findOne({ leadId: lead._id, ...projectScope(req) });
+    if (existing) {
+      res.json({ data: await detail(existing), existing: true });
+      return;
+    }
+    const proposal = await ToolDocument.findOne({ tool: "proposal", "data.leadId": String(lead._id) }).sort({ updatedAt: -1 }).select("_id").lean();
+    const briefingId = await briefingForLead(lead._id, [lead.contactName, lead.company, lead.name]);
+    const project = new Project({
+      ownerId: req.user!._id,
+      createdBy: req.user!._id,
+      name: lead.name,
+      contactId: lead.contactId,
+      companyId: lead.companyId,
+      clientName: lead.company || lead.contactName || "",
+      leadId: lead._id,
+      proposalId: proposal?._id,
+      briefingId,
+      value: lead.closedValue ?? lead.value ?? 0,
+      status: "planejamento",
+      startDate: today(),
+      dueDate: lead.eventDate && /^\d{4}-\d{2}-\d{2}$/.test(lead.eventDate) ? lead.eventDate : "",
+      phases: (await templatePhases()).map((phase) => ({ ...phase, manualProgress: 0 })),
+    });
+    // Ajustes enviados junto (ex.: responsável, supervisor, prazo).
+    await applyBody(req, project, (req.body || {}) as Record<string, unknown>);
+    await project.save();
+    await Lead.updateOne(
+      { _id: lead._id },
+      { $push: { history: { at: new Date(), text: `Projeto "${project.name}" criado`, userName: req.user!.name } } },
+      { timestamps: false },
+    );
+    await notifySupervisor(req, project, undefined);
+    res.status(201).json({ data: await detail(project), existing: false });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Demanda do projeto: título, responsável, prazo, etapa e conclusão. */
+function applyTaskBody(task: ITask, project: IProject, body: Record<string, unknown>) {
+  if (typeof body.title === "string" && body.title.trim()) task.title = body.title.trim();
+  if (typeof body.notes === "string") task.notes = body.notes;
+  if (typeof body.type === "string") task.type = body.type.trim();
+  if (body.dueDate !== undefined) task.dueDate = dateOnly(body.dueDate);
+  if (typeof body.time === "string") task.time = /^\d{2}:\d{2}$/.test(body.time) ? body.time : "";
+  if (typeof body.done === "boolean") task.done = body.done;
+  if (body.phaseId !== undefined) {
+    const phaseId = typeof body.phaseId === "string" ? body.phaseId : "";
+    task.phaseId = project.phases.some((phase) => String(phase._id) === phaseId) ? new Types.ObjectId(phaseId) : undefined;
+  }
+  const ownerId = idOrUndefined(body.ownerId);
+  if (ownerId) task.ownerId = ownerId;
+}
+
+async function notifyAssignee(req: Request, task: ITask, project: IProject) {
+  if (String(task.ownerId) === String(req.user!._id)) return;
+  await notify([task.ownerId], {
+    type: "project_task",
+    title: `Nova demanda: ${task.title}`,
+    body: `Projeto "${project.name}" · por ${req.user!.name}.`,
+    link: `/projetos/${project._id}`,
+  });
+}
+
+/** POST /projects/:id/tasks */
+export async function createProjectTask(req: Request, res: Response, next: NextFunction) {
+  try {
+    const project = await findProject(req);
+    if (!project) return notFound(res);
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.title !== "string" || !body.title.trim()) {
+      res.status(400).json({ error: "Informe a demanda." });
+      return;
+    }
+    const task = new Task({ ownerId: req.user!._id, projectId: project._id, leadId: project.leadId });
+    applyTaskBody(task, project, body);
+    await task.save();
+    await syncTask(task);
+    await notifyAssignee(req, task, project);
+    const [data] = await withTaskNames([task.toObject()]);
+    res.status(201).json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** PATCH /projects/:id/tasks/:taskId — concluir, mudar etapa, prazo ou responsável. */
+export async function updateProjectTask(req: Request, res: Response, next: NextFunction) {
+  try {
+    const project = await findProject(req);
+    if (!project || !isValidObjectId(req.params.taskId)) return notFound(res);
+    const task = await Task.findOne({ _id: req.params.taskId, projectId: project._id });
+    if (!task) {
+      res.status(404).json({ error: "Demanda não encontrada." });
+      return;
+    }
+    const previousOwner = String(task.ownerId);
+    applyTaskBody(task, project, (req.body || {}) as Record<string, unknown>);
+    const reassigned = String(task.ownerId) !== previousOwner;
+    // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.
+    if (reassigned && task.googleEventId) {
+      await removeEvent(previousOwner, task.googleEventId);
+      task.googleEventId = "";
+    }
+    await task.save();
+    await syncTask(task);
+    if (reassigned) await notifyAssignee(req, task, project);
+    const [data] = await withTaskNames([task.toObject()]);
+    res.json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function deleteProjectTask(req: Request, res: Response, next: NextFunction) {
+  try {
+    const project = await findProject(req);
+    if (!project || !isValidObjectId(req.params.taskId)) return notFound(res);
+    const task = await Task.findOneAndDelete({ _id: req.params.taskId, projectId: project._id });
+    if (!task) {
+      res.status(404).json({ error: "Demanda não encontrada." });
+      return;
+    }
+    if (task.googleEventId) await removeEvent(String(task.ownerId), task.googleEventId);
+    res.status(204).send();
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** GET /projects/template */
+export async function getProjectTemplate(_req: Request, res: Response, next: NextFunction) {
+  try {
+    res.json({ data: { phases: await templatePhases() } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** PUT /projects/template — etapas padrão dos próximos projetos. */
+export async function saveProjectTemplate(req: Request, res: Response, next: NextFunction) {
+  try {
+    const phases = (sanitizePhases(req.body?.phases) || []).map((phase) => ({ name: phase.name, weight: phase.weight }));
+    const template = (await ProjectTemplate.findOne()) || new ProjectTemplate();
+    template.set("phases", phases);
+    await template.save();
+    res.json({ data: { phases: phases.length ? phases : DEFAULT_PROJECT_PHASES } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** GET /projects/documents/:tool — propostas e briefings para ligar ao projeto (só título). */
+export async function listLinkableDocuments(req: Request, res: Response, next: NextFunction) {
+  try {
+    const tool = req.params.tool;
+    if (tool !== "proposal" && tool !== "briefing") {
+      res.status(404).json({ error: "Ferramenta não encontrada." });
+      return;
+    }
+    const module = tool === "proposal" ? "propostas" : "briefing";
+    const level = req.access?.levels[module] || "none";
+    const scope = level === "all" || seesAllProjects(req) ? {} : { ownerId: req.user!._id };
+    const docs = await ToolDocument.find({ tool, ...scope }).select("title updatedAt data.leadId data.client.clientName").sort({ updatedAt: -1 }).limit(300).lean();
+    res.json({
+      data: docs.map((doc) => {
+        const data = (doc.data || {}) as { leadId?: string; client?: { clientName?: string } };
+        return { _id: String(doc._id), title: doc.title, updatedAt: doc.updatedAt, leadId: data.leadId || "", clientName: data.client?.clientName || "" };
+      }),
+    });
+  } catch (error) {
+    next(error);
+  }
+}

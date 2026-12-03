@@ -66,6 +66,7 @@ import {
   updateGroup,
   updateNote,
 } from "../controllers/note.controller";
+import { dismissNoteDemand, extractNoteDemands, registerNoteDemand } from "../controllers/noteDemand.controller";
 import {
   createForm,
   deleteForm,
@@ -160,6 +161,7 @@ import * as whatsappRoutes from "./whatsapp";
 import * as assinafyRoutes from "./assinafy";
 import * as automationRoutes from "./automation";
 import * as mediaRoutes from "./media";
+import * as projectRoutes from "./projects";
 
 const router = Router();
 
@@ -207,6 +209,7 @@ router.use(whatsappRoutes.privateRouter);
 router.use(assinafyRoutes.privateRouter);
 router.use(automationRoutes.privateRouter);
 router.use(mediaRoutes.privateRouter);
+router.use(projectRoutes.privateRouter);
 
 // Assistente (Claude): consulta CRM, agenda, propostas, contatos e financeiro conforme o acesso de cada um.
 router.post("/assistant/chat", chatWithAssistant);
@@ -329,6 +332,9 @@ router.delete("/notes/:id", notesAccess, deleteNote);
 router.put("/notes/:id/group", notesAccess, moveNote);
 router.post("/notes/:id/share", notesAccess, shareNote);
 router.delete("/notes/:id/share/:userId", notesAccess, unshareNote);
+router.post("/notes/:id/demands/extract", notesAccess, extractNoteDemands);
+router.post("/notes/:id/demands/:demandId/register", notesAccess, registerNoteDemand);
+router.delete("/notes/:id/demands/:demandId", notesAccess, dismissNoteDemand);
 router.get("/note-groups", notesAccess, listGroups);
 router.post("/note-groups", notesAccess, createGroup);
 router.patch("/note-groups/:id", notesAccess, updateGroup);

@@ -2,6 +2,8 @@ import type { NextFunction, Request, Response } from "express";
 import { isValidObjectId } from "mongoose";
 import Lead from "../models/Lead";
 import Task, { type ITask } from "../models/Task";
+import Project from "../models/Project";
+import { projectScope } from "../lib/projectAccess";
 import { ownerScope, recordScope, withOwnerNames } from "../lib/ownership";
 import { removeEvent, syncTask } from "../lib/googleCalendar";
 import { acrossOrgs, currentOrgId } from "../lib/tenant";
@@ -31,7 +33,7 @@ async function withLeadNames<T extends { leadId?: unknown }>(tasks: T[]) {
   return tasks.map((task) => ({ ...task, leadName: task.leadId ? names.get(String(task.leadId)) || "" : "" }));
 }
 
-/** GET /tasks?leadId=&status=pending|done&from=YYYY-MM-DD&to=YYYY-MM-DD */
+/** GET /tasks?leadId=&projectId=&status=pending|done&from=YYYY-MM-DD&to=YYYY-MM-DD */
 export async function listTasks(req: Request, res: Response, next: NextFunction) {
   try {
     const filter: Record<string, unknown> = { ...ownerScope(req) };
@@ -41,6 +43,16 @@ export async function listTasks(req: Request, res: Response, next: NextFunction)
       filter.leadId = req.query.leadId;
       const lead = await Lead.exists({ _id: req.query.leadId, ...recordScope(req) });
       if (!lead) {
+        res.json({ data: [] });
+        return;
+      }
+    }
+    if (typeof req.query.projectId === "string" && isValidObjectId(req.query.projectId)) {
+      // Demandas do projeto: de qualquer responsável, para quem acessa o projeto.
+      delete filter.ownerId;
+      filter.projectId = req.query.projectId;
+      const project = await Project.exists({ _id: req.query.projectId, ...projectScope(req) });
+      if (!project) {
         res.json({ data: [] });
         return;
       }
@@ -59,7 +71,7 @@ export async function listTasks(req: Request, res: Response, next: NextFunction)
     );
     const data = await withOwnerNames(await withLeadNames(docs));
     // Agenda: compromissos da própria pessoa nas outras empresas em que ela trabalha (só leitura).
-    if (req.query.otherOrgs === "1" && !filter.leadId) {
+    if (req.query.otherOrgs === "1" && !filter.leadId && !filter.projectId) {
       res.json({ data: [...data, ...(await otherOrgTasks(req, filter.dueDate))] });
       return;
     }

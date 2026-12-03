@@ -14,7 +14,7 @@ type ShareLike = { userId: unknown; permission?: string };
 
 const permissionOf = (value: unknown) => (value === "edit" ? "edit" : "view");
 
-async function withNames<T extends { ownerId: unknown; shares?: ShareLike[] }>(notes: T[]) {
+export async function withNames<T extends { ownerId: unknown; shares?: ShareLike[] }>(notes: T[]) {
   const ids = [...new Set(notes.flatMap((note) => [String(note.ownerId), ...(note.shares || []).map((share) => String(share.userId))]))];
   const users = await User.find({ _id: { $in: ids } }).select("name").lean();
   const names = new Map(users.map((user) => [String(user._id), user.name]));
@@ -119,7 +119,7 @@ export async function createNote(req: Request, res: Response, next: NextFunction
 }
 
 /** Filtro de quem enxerga a anotação: o dono ou alguém com quem ela foi compartilhada. */
-function visibleTo(req: Request) {
+export function visibleTo(req: Request) {
   const userId = req.user!._id;
   return { $or: [{ ownerId: userId }, { "shares.userId": userId }] };
 }

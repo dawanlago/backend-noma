@@ -1,0 +1,94 @@
+import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
+import { tenantPlugin } from "../lib/tenant";
+
+export const PROJECT_STATUSES = ["planejamento", "em_andamento", "pausado", "concluido", "cancelado"] as const;
+export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
+
+/** Etapa do projeto (ordem = posição na lista). */
+export interface IProjectPhase {
+  _id: Types.ObjectId;
+  name: string;
+  /** Peso no progresso do projeto. */
+  weight: number;
+  /** % usado quando a etapa não tem tarefas (0 a 100). */
+  manualProgress: number;
+}
+
+/**
+ * Projeto (produção) de um cliente: liga a negociação ganha, a proposta e o briefing,
+ * tem etapas com peso e as demandas são atividades (Task) com `projectId` e `phaseId`.
+ */
+export interface IProject extends Document {
+  _id: Types.ObjectId;
+  /** Responsável pelo projeto (também define o acesso "Só os meus"). */
+  ownerId: Types.ObjectId;
+  createdBy?: Types.ObjectId;
+  /** Supervisão: acompanha o projeto e também o enxerga no acesso "Só os meus". */
+  supervisorId?: Types.ObjectId;
+  name: string;
+  contactId?: Types.ObjectId;
+  companyId?: Types.ObjectId;
+  /** Nome do cliente copiado para os cards e agrupamentos. */
+  clientName: string;
+  leadId?: Types.ObjectId;
+  /** Proposta e briefing são documentos das ferramentas (ToolDocument). */
+  proposalId?: Types.ObjectId;
+  briefingId?: Types.ObjectId;
+  value: number;
+  status: ProjectStatus;
+  /** YYYY-MM-DD (opcional). */
+  startDate: string;
+  dueDate: string;
+  phases: Types.DocumentArray<IProjectPhase & Types.Subdocument>;
+  notes: string;
+  completedAt?: Date;
+  orgId?: Types.ObjectId;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const PhaseSchema = new Schema<IProjectPhase>({
+  name: { type: String, required: true, trim: true },
+  weight: { type: Number, min: 0, max: 1000, default: 1 },
+  manualProgress: { type: Number, min: 0, max: 100, default: 0 },
+});
+
+const DATE = { type: String, trim: true, default: "", match: /^(\d{4}-\d{2}-\d{2})?$/ };
+
+const ProjectSchema = new Schema<IProject>(
+  {
+    ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    createdBy: { type: Schema.Types.ObjectId, ref: "User" },
+    supervisorId: { type: Schema.Types.ObjectId, ref: "User" },
+    name: { type: String, required: true, trim: true },
+    contactId: { type: Schema.Types.ObjectId, ref: "Contact" },
+    companyId: { type: Schema.Types.ObjectId, ref: "Company" },
+    clientName: { type: String, trim: true, default: "" },
+    leadId: { type: Schema.Types.ObjectId, ref: "Lead" },
+    proposalId: { type: Schema.Types.ObjectId, ref: "ToolDocument" },
+    briefingId: { type: Schema.Types.ObjectId, ref: "ToolDocument" },
+    value: { type: Number, min: 0, default: 0 },
+    status: { type: String, enum: PROJECT_STATUSES, default: "planejamento" },
+    startDate: DATE,
+    dueDate: DATE,
+    phases: { type: [PhaseSchema], default: [] },
+    notes: { type: String, default: "" },
+    completedAt: { type: Date },
+  },
+  { timestamps: true },
+);
+
+ProjectSchema.pre("save", function syncDerived() {
+  if (this.isNew && !this.createdBy) this.createdBy = this.ownerId;
+  if (this.isModified("status")) this.completedAt = this.status === "concluido" ? this.completedAt || new Date() : undefined;
+});
+
+ProjectSchema.index({ ownerId: 1, status: 1 });
+ProjectSchema.index({ supervisorId: 1 });
+ProjectSchema.index({ leadId: 1 });
+
+ProjectSchema.plugin(tenantPlugin);
+
+const Project: Model<IProject> = models.Project || model<IProject>("Project", ProjectSchema);
+
+export default Project;

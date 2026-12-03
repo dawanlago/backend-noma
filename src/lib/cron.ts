@@ -151,17 +151,37 @@ export async function sendWeeklyReport(now: number, recipients?: string[]) {
   return true;
 }
 
-/** Relatórios semanais das empresas cujo dia e hora (Brasília) já chegaram e que ainda não receberam nesta semana. */
+/**
+ * Hora em que o agendador da Vercel roda (cron "0 11 * * *" = 8h de Brasília, uma vez por dia).
+ * Relatório marcado para depois dessa hora sai na rodada do próprio dia, em vez de nunca sair.
+ */
+export const DAILY_TICK_HOUR = 8;
+
+/**
+ * Último horário de envio previsto (Brasília) até `now`: o dia da semana escolhido, na hora escolhida
+ * (limitada à hora da rodada diária). Se a rodada daquele dia falhou, o relatório sai na próxima.
+ */
+export function lastWeeklySlot(now: number, weekday: number, hour: number) {
+  const sendHour = Math.min(Math.max(0, Math.floor(hour)), DAILY_TICK_HOUR);
+  const { date, weekday: today } = localParts(now);
+  const back = (today - weekday + 7) % 7;
+  const [y, m, d] = date.split("-").map(Number);
+  const slotDate = new Date(Date.UTC(y, m - 1, d - back)).toISOString().slice(0, 10);
+  let slot = toInstant(slotDate, `${String(sendHour).padStart(2, "0")}:00`);
+  if (slot > now) slot -= 7 * DAY;
+  return slot;
+}
+
+/** Relatórios semanais das empresas cujo horário previsto já passou e que ainda não receberam desde então. */
 async function sendWeeklyReports(now: number) {
-  const { weekday, time, date } = localParts(now);
   const orgs = await Organization.find({ isActive: true }).select("_id").lean();
   let sent = 0;
   for (const org of orgs) {
     await runWithOrg(org._id, async () => {
       const settings = await getSettings();
       const cfg = settings.weeklyReport;
-      if (!cfg?.enabled || weekday !== cfg.weekday || Number(time.slice(0, 2)) < cfg.hour) return;
-      const slotStart = toInstant(date, `${String(cfg.hour).padStart(2, "0")}:00`);
+      if (!cfg?.enabled) return;
+      const slotStart = lastWeeklySlot(now, cfg.weekday, cfg.hour);
       if (cfg.lastSentAt && cfg.lastSentAt.getTime() >= slotStart) return;
       if (await sendWeeklyReport(now)) {
         settings.set("weeklyReport.lastSentAt", new Date(now));

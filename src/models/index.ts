@@ -33,6 +33,8 @@ export { default as Booking } from "./Booking";
 export { default as Notification } from "./Notification";
 export { default as BucketMovement } from "./BucketMovement";
 export { default as Integration } from "./Integration";
+export { default as Project } from "./Project";
+export { default as ProjectTemplate } from "./ProjectTemplate";
 
 export type { IUser } from "./User";
 export type { ICompany } from "./Company";
@@ -55,3 +57,4 @@ export type { IOptionItem } from "./OptionItem";
 export type { ICustomField } from "./CustomField";
 export type { IStoredFile } from "./StoredFile";
 export type { IContractTemplate } from "./ContractTemplate";
+export type { IProject } from "./Project";

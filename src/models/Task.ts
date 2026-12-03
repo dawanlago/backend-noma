@@ -21,6 +21,9 @@ export interface ITask extends Document {
   done: boolean;
   doneAt?: Date;
   leadId?: Types.ObjectId;
+  /** Demanda de um projeto (e a etapa dele). */
+  projectId?: Types.ObjectId;
+  phaseId?: Types.ObjectId;
   notes: string;
   /** Duração em minutos (compromissos com hora). */
   duration: number;
@@ -45,6 +48,8 @@ const TaskSchema = new Schema<ITask>(
     done: { type: Boolean, default: false },
     doneAt: { type: Date },
     leadId: { type: Schema.Types.ObjectId, ref: "Lead" },
+    projectId: { type: Schema.Types.ObjectId, ref: "Project" },
+    phaseId: { type: Schema.Types.ObjectId },
     notes: { type: String, default: "" },
     duration: { type: Number, default: 60, min: 5, max: 1440 },
     googleEventId: { type: String, default: "" },
@@ -62,6 +67,7 @@ TaskSchema.pre("save", function syncStatus() {
 
 TaskSchema.index({ ownerId: 1, done: 1, dueDate: 1 });
 TaskSchema.index({ leadId: 1 });
+TaskSchema.index({ projectId: 1, phaseId: 1 });
 
 TaskSchema.plugin(tenantPlugin);
 

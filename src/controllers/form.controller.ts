@@ -1,5 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 import { notify } from "../lib/notifications";
+import { emailConfigured, sendMail } from "../lib/email";
+import User from "../models/User";
 import SchedulingLink from "../models/SchedulingLink";
 import Company from "../models/Company";
 import Contact from "../models/Contact";
@@ -454,6 +456,38 @@ async function applyToCrm(form: IForm, answers: Answers, info: EventInfo | null)
   return { contactId: contact._id, leadId: lead._id };
 }
 
+/* -------------------- Aviso por e-mail de cada resposta -------------------- */
+
+const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
+
+/**
+ * Manda as respostas por e-mail para quem é dono do formulário (se o envio de e-mail estiver
+ * configurado). Nunca impede o envio do formulário: erros só vão para o log.
+ */
+async function emailFormResponse(form: IForm, answers: Answers, info: EventInfo | null, context: { from?: string; link: string }) {
+  try {
+    if (!emailConfigured() || !form.ownerId) return;
+    const owner = await User.findById(form.ownerId).select("email isActive").lean();
+    if (!owner?.email || owner.isActive === false) return;
+    const summary = [eventSummary(info), answersSummary(form.fields, answers)].filter(Boolean).join("\n");
+    const base = (process.env.FRONTEND_URL || "").replace(/\/+$/, "");
+    const url = base ? `${base}${context.link}` : "";
+    const intro = context.from ? `${context.from} respondeu o formulário "${form.name}".` : `Nova resposta no formulário "${form.name}".`;
+    await sendMail({
+      to: owner.email,
+      subject: `Nova resposta: ${form.name}`,
+      text: [intro, summary, url ? `Ver no Noma: ${url}` : ""].filter(Boolean).join("\n\n"),
+      html: `<div style="font-family:sans-serif;font-size:14px;color:#111">
+<p>${escapeHtml(intro)}</p>
+<div style="background:#f6f7f9;border-radius:10px;padding:14px 16px;line-height:1.6">${escapeHtml(summary).replace(/\n/g, "<br>")}</div>
+${url ? `<p><a href="${escapeHtml(url)}" style="display:inline-block;margin-top:8px;padding:10px 16px;background:#1a73e8;color:#fff;border-radius:8px;text-decoration:none;font-weight:600">Ver no Noma</a></p>` : ""}
+</div>`,
+    });
+  } catch (error) {
+    console.error("[formulário:e-mail]", error instanceof Error ? error.message : error);
+  }
+}
+
 /** Campos gravados quando o preenchimento é enviado de vez. */
 function completeFields(form: IForm, answers: Answers, info: EventInfo | null) {
   return {
@@ -511,6 +545,7 @@ export async function submitPublicForm(req: Request, res: Response, next: NextFu
       response = await FormResponse.create({ formId: form._id, ownerId: form.ownerId, ...fields });
     }
 
+    let leadLink = "";
     if (form.createLead) {
       const linked = await applyToCrm(form, answers, info);
       if (linked.contactId) {
@@ -518,7 +553,18 @@ export async function submitPublicForm(req: Request, res: Response, next: NextFu
         response.leadId = linked.leadId;
         await response.save();
       }
+      if (linked.leadId) leadLink = `/crm/${linked.leadId}`;
+    } else {
+      // Sem CRM ninguém era avisado: o dono do formulário recebe o aviso no sino.
+      await notify([form.ownerId], {
+        type: "form_response",
+        title: `Nova resposta: ${form.name}`,
+        body: "Veja as respostas no formulário.",
+        link: `/formularios/${form._id}`,
+      });
     }
+    const from = contactFromAnswers(form.fields, answers).name;
+    await emailFormResponse(form, answers, info, { from, link: leadLink || `/formularios/${form._id}` });
     done();
   } catch (error) {
     next(error);
@@ -717,6 +763,10 @@ export async function submitInviteByCode(req: Request, res: Response, next: Next
       },
     );
     const invitedLead = await Lead.findById(invite.leadId).select("ownerId name").lean();
+    await emailFormResponse(form, answers, info, {
+      from: data.name || (invitedLead ? `O cliente de "${invitedLead.name}"` : ""),
+      link: invitedLead ? `/crm/${invitedLead._id}` : `/formularios/${form._id}`,
+    });
     if (invitedLead) {
       await notify([invitedLead.ownerId], {
         type: "form_response",

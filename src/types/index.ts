@@ -17,6 +17,7 @@ export const MODULES = [
   "orcamento",
   "contratos",
   "briefing",
+  "projetos",
   "financeiro",
   "base",
   "produtos",
@@ -37,6 +38,7 @@ const COMMERCIAL: ModuleKey[] = [
   "orcamento",
   "contratos",
   "briefing",
+  "projetos",
   "base",
   "produtos",
 ];
