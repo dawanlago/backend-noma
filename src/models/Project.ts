@@ -38,6 +38,8 @@ export interface IProject extends Document {
   /** Proposta e briefing são documentos das ferramentas (ToolDocument). */
   proposalId?: Types.ObjectId;
   briefingId?: Types.ObjectId;
+  /** Roteiro (ferramenta Roteiros, ToolDocument tool "script"). */
+  scriptId?: Types.ObjectId;
   value: number;
   status: ProjectStatus;
   /** YYYY-MM-DD (opcional). */
@@ -60,6 +62,8 @@ export interface IProject extends Document {
   /** Tipo de entrega (ex.: Reels) e formato (ex.: 9:16 · 30s), vindos do modelo do cartão. */
   deliveryType: string;
   format: string;
+  /** Cartão oculto do quadro (ex.: cartão usado só como modelo). Continua na lista e no link. */
+  hiddenFromBoard: boolean;
   completedAt?: Date;
   orgId?: Types.ObjectId;
   createdAt: Date;
@@ -87,6 +91,7 @@ const ProjectSchema = new Schema<IProject>(
     leadId: { type: Schema.Types.ObjectId, ref: "Lead" },
     proposalId: { type: Schema.Types.ObjectId, ref: "ToolDocument" },
     briefingId: { type: Schema.Types.ObjectId, ref: "ToolDocument" },
+    scriptId: { type: Schema.Types.ObjectId, ref: "ToolDocument" },
     value: { type: Number, min: 0, default: 0 },
     status: { type: String, enum: PROJECT_STATUSES, default: "planejamento" },
     startDate: DATE,
@@ -102,6 +107,7 @@ const ProjectSchema = new Schema<IProject>(
     autoRenew: { type: Boolean, default: false },
     deliveryType: { type: String, trim: true, default: "" },
     format: { type: String, trim: true, default: "" },
+    hiddenFromBoard: { type: Boolean, default: false },
     completedAt: { type: Date },
   },
   { timestamps: true },

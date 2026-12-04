@@ -10,6 +10,7 @@ import { defaultAccess, type AccessLevels } from "./access";
 import { effectivePermissions } from "./permissions";
 import { OPTION_LISTS } from "./optionLists";
 import { getSettings, seedFunnelAndMigrateLeads, seedOptionLists } from "./seedDefaults";
+import { sanitizeOrgKind, sanitizeOrgModules, type OrgKind } from "./orgModules";
 import { runWithOrg } from "./tenant";
 import { MODULES } from "../types";
 
@@ -177,9 +178,24 @@ async function copyConfigFrom(sourceId: Types.ObjectId) {
  * Cria uma empresa nova, já com configurações, listas de opções e um funil.
  * Com `copyFrom`, copia a configuração (funis, opções, campos, etiquetas) de outra empresa.
  */
-export async function createOrganization(input: { name: string; logo?: string; color?: string; copyFrom?: Types.ObjectId | null }) {
+export async function createOrganization(input: {
+  name: string;
+  logo?: string;
+  color?: string;
+  copyFrom?: Types.ObjectId | null;
+  kind?: OrgKind;
+  modules?: unknown;
+}) {
   const last = await Organization.findOne().sort({ order: -1 }).select("order").lean();
-  const org = await Organization.create({ name: input.name, logo: input.logo || "", color: input.color || "", order: (last?.order ?? -1) + 1 });
+  const kind = sanitizeOrgKind(input.kind);
+  const org = await Organization.create({
+    name: input.name,
+    logo: input.logo || "",
+    color: input.color || "",
+    order: (last?.order ?? -1) + 1,
+    kind,
+    modules: kind === "pessoal" ? sanitizeOrgModules(input.modules) : [],
+  });
   await runWithOrg(org._id, async () => {
     await AppSettings.create({
       key: "main",
@@ -198,4 +214,56 @@ export async function createOrganization(input: { name: string; logo?: string; c
 /** Acesso de administrador (tudo liberado) — usado ao criar o vínculo de quem cria a empresa. */
 export function adminMembership(orgId: Types.ObjectId) {
   return { orgId, role: "admin" as const, access: defaultAccess("admin") };
+}
+
+/** Coleções com dados da empresa (todo modelo com `orgId`). */
+function tenantModels() {
+  return mongoose.modelNames()
+    .map((name) => mongoose.model(name))
+    .filter((model) => model.schema.path("orgId"));
+}
+
+export interface OrgUsage {
+  /** Pessoas com acesso à empresa (sem contar quem pergunta). */
+  members: { _id: string; name: string; email: string; onlyOrg: boolean }[];
+  /** Quantidade de registros por coleção (só as que têm algo). */
+  records: Record<string, number>;
+  total: number;
+}
+
+/** O que seria apagado junto com a empresa: pessoas que dependem dela e quantos registros ela tem. */
+export async function organizationUsage(orgId: Types.ObjectId, exceptUserId?: Types.ObjectId | string): Promise<OrgUsage> {
+  const users = await User.find({ "memberships.orgId": orgId, ...(exceptUserId ? { _id: { $ne: exceptUserId } } : {}) })
+    .select("name email memberships")
+    .lean();
+  const records: Record<string, number> = {};
+  for (const model of tenantModels()) {
+    const count = await model.collection.countDocuments({ orgId });
+    if (count) records[model.collection.collectionName] = count;
+  }
+  return {
+    members: users.map((user) => ({
+      _id: String(user._id),
+      name: user.name,
+      email: user.email,
+      onlyOrg: (user.memberships || []).every((item) => String(item.orgId) === String(orgId)),
+    })),
+    records,
+    total: Object.values(records).reduce((sum, value) => sum + value, 0),
+  };
+}
+
+/**
+ * Exclui a empresa de vez: todos os registros dela (de qualquer coleção com `orgId`),
+ * os vínculos das pessoas e a própria empresa. Os usuários continuam existindo.
+ */
+export async function deleteOrganization(orgId: Types.ObjectId) {
+  const deleted: Record<string, number> = {};
+  for (const model of tenantModels()) {
+    const result = await model.collection.deleteMany({ orgId });
+    if (result.deletedCount) deleted[model.collection.collectionName] = result.deletedCount;
+  }
+  await User.updateMany({ "memberships.orgId": orgId }, { $pull: { memberships: { orgId } } });
+  await Organization.deleteOne({ _id: orgId });
+  return deleted;
 }

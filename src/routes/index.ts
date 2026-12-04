@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { Form, FormInvite, Label, NPSInvite, Product, ProposalLink } from "../models";
 import { publicOrg } from "../middlewares/publicOrg";
-import { createOrg, listOrgs, updateOrg } from "../controllers/org.controller";
+import { createOrg, deleteOrg, getOrgUsage, listOrgs, updateOrg } from "../controllers/org.controller";
 import { getHealth } from "../controllers/health.controller";
 import { changePassword, forgotPassword, login, me, resetPassword } from "../controllers/auth.controller";
 import {
@@ -186,6 +186,7 @@ import * as assinafyRoutes from "./assinafy";
 import * as automationRoutes from "./automation";
 import * as mediaRoutes from "./media";
 import * as projectRoutes from "./projects";
+import * as myDashboardRoutes from "./myDashboard";
 
 const router = Router();
 
@@ -235,6 +236,7 @@ router.use(automationRoutes.privateRouter);
 router.use(mediaRoutes.privateRouter);
 router.use(projectRoutes.privateRouter);
 router.use(timeRoutes.privateRouter);
+router.use(myDashboardRoutes.privateRouter);
 
 // Assistente (Claude): consulta CRM, agenda, propostas, contatos e financeiro conforme o acesso de cada um.
 router.post("/assistant/chat", chatWithAssistant);
@@ -270,6 +272,8 @@ router.delete("/custom-fields/:id", settingsAccess, deleteCustomField);
 router.get("/orgs", listOrgs);
 router.post("/orgs", createOrg);
 router.patch("/orgs/:id", updateOrg);
+router.get("/orgs/:id/usage", getOrgUsage);
+router.delete("/orgs/:id", deleteOrg);
 
 router.get("/users", listUsers);
 router.post("/users", requireAdmin, createUser);

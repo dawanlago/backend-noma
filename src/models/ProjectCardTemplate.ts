@@ -12,6 +12,8 @@ export interface IProjectCardTemplate extends Document {
   phases: TemplatePhase[];
   deliveryType: string;
   format: string;
+  /** Oculto: não aparece entre os modelos ao criar um cartão (fica em "Modelos ocultos"). */
+  hidden: boolean;
   createdBy?: Types.ObjectId;
   orgId?: Types.ObjectId;
   createdAt: Date;
@@ -23,6 +25,8 @@ const DemandSchema = new Schema(
     title: { type: String, required: true, trim: true },
     type: { type: String, trim: true, default: "" },
     offsetDays: { type: Number, min: 0, max: 3650, default: null },
+    notes: { type: String, default: "" },
+    steps: { type: [String], default: [] },
   },
   { _id: false },
 );
@@ -44,6 +48,7 @@ const ProjectCardTemplateSchema = new Schema<IProjectCardTemplate>(
     phases: { type: [PhaseSchema], default: [] },
     deliveryType: { type: String, trim: true, default: "" },
     format: { type: String, trim: true, default: "" },
+    hidden: { type: Boolean, default: false },
     createdBy: { type: Schema.Types.ObjectId, ref: "User" },
   },
   { timestamps: true },

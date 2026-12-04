@@ -67,6 +67,10 @@ export interface ITask extends Document {
   customFields: { label: string; value: string }[];
   attachments: { name: string; url: string }[];
   useStandardCard: boolean;
+  /** Roteiro ligado à demanda (ferramenta Roteiros). */
+  scriptId?: Types.ObjectId;
+  /** Demanda salva como modelo: aparece em "Usar modelo" ao criar demandas nos projetos. */
+  isTemplate: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -120,6 +124,8 @@ const TaskSchema = new Schema<ITask>(
       default: [],
     },
     useStandardCard: { type: Boolean, default: true },
+    scriptId: { type: Schema.Types.ObjectId, ref: "ToolDocument" },
+    isTemplate: { type: Boolean, default: false },
   },
   { timestamps: true },
 );

@@ -12,6 +12,7 @@ import {
   DEFAULT_BOARD_STAGES,
   buildTemplateTasks,
   isRecurrence,
+  projectToTemplatePhases,
   recurrenceToProject,
   resolveStageId,
   sanitizeStages,
@@ -187,7 +188,7 @@ export async function createCardTemplate(req: Request, res: Response, next: Next
   }
 }
 
-/** PATCH /project-card-templates/:id */
+/** PATCH /project-card-templates/:id (inclui `hidden`: ocultar/mostrar o modelo na lista de modelos). */
 export async function updateCardTemplate(req: Request, res: Response, next: NextFunction) {
   try {
     if (!isValidObjectId(req.params.id)) {
@@ -209,8 +210,66 @@ export async function updateCardTemplate(req: Request, res: Response, next: Next
       format: body.format ?? template.format,
     });
     template.set(values);
+    if (typeof body.hidden === "boolean") template.hidden = body.hidden;
     await template.save();
     res.json({ data: template.toObject() });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Etapas e demandas de um cartão existente no formato de modelo (projeto no alcance do usuário). */
+async function projectShape(req: Request, id: string) {
+  if (!isValidObjectId(id)) return null;
+  const project = await Project.findOne({ _id: id, ...projectScope(req) });
+  if (!project) return null;
+  const tasks = await Task.find({ projectId: project._id }).select("title type notes dueDate phaseId steps.text createdAt").sort({ dueDate: 1, createdAt: 1 }).lean();
+  return {
+    project,
+    shape: {
+      name: project.name,
+      // Projetos antigos: recorrente sem o campo = mensal (mesma regra do quadro).
+      recurrence: (project.recurrence && project.recurrence !== "none" ? project.recurrence : project.kind === "recorrente" ? "mensal" : "none") as Recurrence,
+      deliveryType: project.deliveryType || "",
+      format: project.format || "",
+      phases: projectToTemplatePhases(project.phases, tasks, project.startDate),
+    },
+  };
+}
+
+/** GET /projects/:id/template-shape — usar um cartão existente como modelo ao criar outro. */
+export async function getTemplateShape(req: Request, res: Response, next: NextFunction) {
+  try {
+    const found = await projectShape(req, req.params.id);
+    if (!found) {
+      res.status(404).json({ error: "Projeto não encontrado." });
+      return;
+    }
+    res.json({ data: found.shape });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /project-card-templates/from-project/:id { name?, hideProject? } — salva o cartão como modelo
+ * (etapas, demandas, descrição e etapas das demandas). `hideProject` tira o cartão original do quadro.
+ */
+export async function createTemplateFromProject(req: Request, res: Response, next: NextFunction) {
+  try {
+    const found = await projectShape(req, req.params.id);
+    if (!found) {
+      res.status(404).json({ error: "Projeto não encontrado." });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : found.project.name.slice(0, 120);
+    const template = await ProjectCardTemplate.create({ name, ...templateBody(found.shape), createdBy: req.user!._id });
+    if (body.hideProject === true && !found.project.hiddenFromBoard) {
+      found.project.hiddenFromBoard = true;
+      await found.project.save();
+    }
+    res.status(201).json({ data: template.toObject(), hiddenFromBoard: found.project.hiddenFromBoard });
   } catch (error) {
     next(error);
   }

@@ -119,17 +119,56 @@ export interface SummaryEntry extends EntryLike {
   userId: unknown;
   projectId?: unknown;
   taskId?: unknown;
+  taskIds?: unknown[];
 }
 
-/** Soma por chave (projeto, atividade ou pessoa) dentro do período, maior primeiro. */
+/** Maior número de demandas mencionadas num registro de tempo. */
+export const MAX_ENTRY_TASKS = 10;
+
+/**
+ * Demandas em que o registro foi trabalhado: `taskIds` (novas) mais `taskId` (registros antigos), sem repetir.
+ * `taskId` é sempre a primeira de `taskIds` (compatibilidade).
+ */
+export function entryTaskIds(entry: { taskId?: unknown; taskIds?: unknown[] | null }): string[] {
+  const ids = [...(entry.taskId ? [String(entry.taskId)] : []), ...(entry.taskIds || []).filter(Boolean).map(String)];
+  return [...new Set(ids)];
+}
+
+/**
+ * Demandas pedidas no corpo (POST/PATCH): `taskIds` (lista) ou `taskId` (uma). Sem repetidas, no máximo MAX_ENTRY_TASKS.
+ * `undefined` quando o corpo não fala de demandas.
+ */
+export function requestedTaskIds(body: Record<string, unknown>): string[] | undefined {
+  let raw: unknown[];
+  if (Array.isArray(body.taskIds)) raw = body.taskIds;
+  else if ("taskIds" in body && (body.taskIds === null || body.taskIds === "")) raw = [];
+  else if ("taskId" in body) raw = body.taskId ? [body.taskId] : [];
+  else return undefined;
+  const ids = raw.map((value) => (typeof value === "string" ? value.trim() : value ? String(value) : "")).filter(Boolean);
+  return [...new Set(ids)].slice(0, MAX_ENTRY_TASKS);
+}
+
+/** "Natal – ACN, Teaser" (títulos das demandas, na ordem do registro). */
+export function taskTitlesLabel(ids: string[], titles: Map<string, string>): string {
+  return ids
+    .map((id) => titles.get(id) || "")
+    .filter(Boolean)
+    .join(", ");
+}
+
+/**
+ * Soma por chave (projeto, atividade ou pessoa) dentro do período, maior primeiro.
+ * A chave pode ser uma lista (demandas mencionadas): o tempo do registro conta inteiro para cada uma.
+ */
 export function sumBy<T extends SummaryEntry>(entries: T[], key: (entry: T) => unknown, from: Date, to: Date, now: Date = new Date()) {
   const totals = new Map<string, number>();
   for (const entry of entries) {
-    const id = key(entry);
-    if (!id) continue;
+    const value = key(entry);
+    const ids = (Array.isArray(value) ? value : [value]).filter(Boolean).map(String);
+    if (!ids.length) continue;
     const sec = overlapSec(entry, from, to, now);
     if (!sec) continue;
-    totals.set(String(id), (totals.get(String(id)) || 0) + sec);
+    for (const id of new Set(ids)) totals.set(id, (totals.get(id) || 0) + sec);
   }
   return [...totals.entries()].map(([id, sec]) => ({ id, sec })).sort((a, b) => b.sec - a.sec);
 }

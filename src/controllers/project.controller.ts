@@ -18,6 +18,7 @@ import { decorateTasks, normalizeAssignees, notifyNewMembers } from "../lib/task
 import { clampPercent, countTasks, progressFromCounts, type TaskCounts } from "../lib/projectProgress";
 import { isRecurrence } from "../lib/projectBoard";
 import { currentOrgId } from "../lib/tenant";
+import { TOOL_MODULES } from "../types";
 
 /** Equipe do projeto: só usuários ativos da empresa (até 30), sem repetir. */
 async function validMembers(value: unknown): Promise<Types.ObjectId[]> {
@@ -52,6 +53,39 @@ function today() {
 
 function notFound(res: Response) {
   res.status(404).json({ error: "Projeto não encontrado." });
+}
+
+/** Documentos das ferramentas que podem ser ligados a projetos e demandas. */
+export const LINKABLE_TOOLS = ["proposal", "briefing", "script"] as const;
+export type LinkableTool = (typeof LINKABLE_TOOLS)[number];
+
+export function isLinkableTool(value: unknown): value is LinkableTool {
+  return typeof value === "string" && (LINKABLE_TOOLS as readonly string[]).includes(value);
+}
+
+/** Documentos que o usuário pode ligar: todos (nível "todos" do módulo da ferramenta ou quem vê todos os projetos) ou só os dele. */
+export function linkableDocScope(req: Request, tool: LinkableTool): Record<string, unknown> {
+  const level = req.access?.levels[TOOL_MODULES[tool]] || "none";
+  return level === "all" || seesAllProjects(req) ? {} : { ownerId: req.user!._id };
+}
+
+function validationError(message: string) {
+  const error = new Error(message);
+  error.name = "ValidationError";
+  return error;
+}
+
+/**
+ * Documento a ligar (proposta, briefing ou roteiro): vazio desliga; o mesmo de antes continua;
+ * um novo precisa ser da ferramenta certa e estar no alcance do usuário.
+ */
+export async function resolveLinkedDoc(req: Request, tool: LinkableTool, value: unknown, current?: Types.ObjectId) {
+  const id = idOrUndefined(value);
+  if (!id) return undefined;
+  if (current && String(current) === String(id)) return current;
+  const doc = await ToolDocument.findOne({ _id: id, tool, ...linkableDocScope(req, tool) }).select("_id").lean();
+  if (!doc) throw validationError("Documento não encontrado ou sem acesso.");
+  return doc._id;
 }
 
 /** Etapas padrão da empresa (ou as do sistema, se ninguém editou). */
@@ -113,9 +147,11 @@ export async function applyBody(req: Request, project: IProject, body: Record<st
     const ownerId = idOrUndefined(body.ownerId);
     if (ownerId) project.ownerId = ownerId;
   }
-  for (const key of ["leadId", "proposalId", "briefingId"] as const) {
-    if (body[key] !== undefined) project[key] = idOrUndefined(body[key]);
-  }
+  if (body.leadId !== undefined) project.leadId = idOrUndefined(body.leadId);
+  if (body.proposalId !== undefined) project.proposalId = await resolveLinkedDoc(req, "proposal", body.proposalId, project.proposalId);
+  if (body.briefingId !== undefined) project.briefingId = await resolveLinkedDoc(req, "briefing", body.briefingId, project.briefingId);
+  if (body.scriptId !== undefined) project.scriptId = await resolveLinkedDoc(req, "script", body.scriptId, project.scriptId);
+  if (typeof body.hiddenFromBoard === "boolean") project.hiddenFromBoard = body.hiddenFromBoard;
   let clientChanged = false;
   for (const key of ["contactId", "companyId"] as const) {
     if (body[key] !== undefined) {
@@ -248,16 +284,22 @@ export async function detail(project: IProject) {
   const tasks = await Task.find({ projectId: project._id }).sort({ done: 1, dueDate: 1, createdAt: 1 }).lean();
   const counts = new Map([[String(project._id), countTasks(tasks)]]);
   const [decorated] = await decorate([project.toObject() as unknown as LeanProject], counts);
-  const [proposal, briefing, lead] = await Promise.all([
+  const scriptIds = [...new Set([project.scriptId, ...tasks.map((task) => task.scriptId)].filter(Boolean).map(String))];
+  const [proposal, briefing, scripts, lead] = await Promise.all([
     project.proposalId ? ToolDocument.findOne({ _id: project.proposalId, tool: "proposal" }).select("title updatedAt").lean() : null,
     project.briefingId ? ToolDocument.findOne({ _id: project.briefingId, tool: "briefing" }).select("title updatedAt").lean() : null,
+    scriptIds.length ? ToolDocument.find({ _id: { $in: scriptIds }, tool: "script" }).select("title updatedAt").lean() : [],
     project.leadId ? Lead.findById(project.leadId).select("name status").lean() : null,
   ]);
+  const linked = (doc?: { _id: unknown; title: string; updatedAt: Date } | null) => (doc ? { _id: String(doc._id), title: doc.title, updatedAt: doc.updatedAt } : null);
+  const scriptById = new Map(scripts.map((doc) => [String(doc._id), linked(doc)]));
+  const named = await withTaskNames(tasks);
   return {
     ...decorated,
-    tasks: await withTaskNames(tasks),
-    proposal: proposal ? { _id: String(proposal._id), title: proposal.title, updatedAt: proposal.updatedAt } : null,
-    briefing: briefing ? { _id: String(briefing._id), title: briefing.title, updatedAt: briefing.updatedAt } : null,
+    tasks: named.map((task) => ({ ...task, script: task.scriptId ? scriptById.get(String(task.scriptId)) || null : null })),
+    proposal: linked(proposal),
+    briefing: linked(briefing),
+    script: project.scriptId ? scriptById.get(String(project.scriptId)) || null : null,
     lead: lead ? { _id: String(lead._id), name: lead.name, status: lead.status } : null,
   };
 }
@@ -430,8 +472,8 @@ export async function createFromLead(req: Request, res: Response, next: NextFunc
   }
 }
 
-/** Demanda do projeto: título, responsável, prazo, etapa e conclusão. */
-function applyTaskBody(task: ITask, project: IProject, body: Record<string, unknown>) {
+/** Demanda do projeto: título, responsável, prazo, etapa, conclusão, roteiro e "modelo". */
+async function applyTaskBody(req: Request, task: ITask, project: IProject, body: Record<string, unknown>) {
   if (typeof body.title === "string" && body.title.trim()) task.title = body.title.trim();
   if (typeof body.notes === "string") task.notes = body.notes;
   if (typeof body.type === "string") task.type = body.type.trim();
@@ -446,7 +488,69 @@ function applyTaskBody(task: ITask, project: IProject, body: Record<string, unkn
   if (ownerId) task.ownerId = ownerId;
   if (body.assigneeIds !== undefined) task.assigneeIds = normalizeAssignees(body.assigneeIds, task.ownerId);
   else if (ownerId) task.assigneeIds = task.assigneeIds.filter((id) => String(id) !== String(task.ownerId));
+  if (body.scriptId !== undefined) task.scriptId = await resolveLinkedDoc(req, "script", body.scriptId, task.scriptId);
+  if (typeof body.isTemplate === "boolean") task.isTemplate = body.isTemplate;
   applyDemandFields(task, body);
+}
+
+/** Demanda que o usuário enxerga (num projeto do alcance dele) para servir de modelo. */
+async function findSourceTask(req: Request, taskId: unknown) {
+  if (typeof taskId !== "string" || !isValidObjectId(taskId)) return null;
+  const source = await Task.findOne({ _id: taskId, projectId: { $exists: true } }).lean();
+  if (!source?.projectId) return null;
+  const visible = await Project.exists({ _id: source.projectId, ...projectScope(req) });
+  return visible ? source : null;
+}
+
+/**
+ * Campos copiados de uma demanda-modelo: descrição, tipo, cartão (tipo de entrega, formato,
+ * links, campos adicionados, anexos) e etapas (sem o "feito"). Responsáveis só se pedido.
+ */
+export function copyFromTemplateTask(
+  source: Pick<ITask, "notes" | "type" | "deliveryType" | "format" | "materialsUrl" | "referenceUrl" | "customFields" | "attachments" | "useStandardCard" | "ownerId" | "assigneeIds"> & {
+    steps?: { text: string }[];
+  },
+  withPeople: boolean,
+) {
+  return {
+    notes: source.notes || "",
+    type: source.type || "",
+    deliveryType: source.deliveryType || "",
+    format: source.format || "",
+    materialsUrl: source.materialsUrl || "",
+    referenceUrl: source.referenceUrl || "",
+    customFields: (source.customFields || []).map((field) => ({ label: field.label, value: field.value })),
+    attachments: (source.attachments || []).map((file) => ({ name: file.name, url: file.url })),
+    useStandardCard: source.useStandardCard !== false,
+    steps: (source.steps || []).map((step) => ({ text: step.text, done: false })),
+    ...(withPeople ? { ownerId: String(source.ownerId), assigneeIds: (source.assigneeIds || []).map(String) } : {}),
+  };
+}
+
+/** GET /projects/demand-templates — demandas salvas como modelo (em projetos que o usuário vê). */
+export async function listDemandTemplates(req: Request, res: Response, next: NextFunction) {
+  try {
+    const projects = await Project.find(projectScope(req)).select("_id name").limit(2000).lean();
+    const names = new Map(projects.map((project) => [String(project._id), project.name]));
+    const tasks = await Task.find({ isTemplate: true, projectId: { $in: projects.map((project) => project._id) } })
+      .select("title projectId type deliveryType format steps")
+      .sort({ title: 1 })
+      .limit(300)
+      .lean();
+    res.json({
+      data: tasks.map((task) => ({
+        _id: String(task._id),
+        title: task.title,
+        projectId: String(task.projectId),
+        projectName: names.get(String(task.projectId)) || "",
+        deliveryType: task.deliveryType || "",
+        format: task.format || "",
+        stepsCount: (task.steps || []).length,
+      })),
+    });
+  } catch (error) {
+    next(error);
+  }
 }
 
 async function notifyAssignee(req: Request, task: ITask, project: IProject) {
@@ -470,7 +574,18 @@ export async function createProjectTask(req: Request, res: Response, next: NextF
       return;
     }
     const task = new Task({ ownerId: req.user!._id, projectId: project._id, leadId: project.leadId });
-    applyTaskBody(task, project, body);
+    // "Usar modelo": parte de uma demanda existente; o corpo (título, etapa, prazo...) tem a palavra final.
+    if (body.fromTaskId !== undefined) {
+      const source = await findSourceTask(req, body.fromTaskId);
+      if (!source) {
+        res.status(404).json({ error: "Demanda modelo não encontrada." });
+        return;
+      }
+      const copied = copyFromTemplateTask(source, body.copyPeople === true);
+      await applyTaskBody(req, task, project, { ...copied, ...body });
+    } else {
+      await applyTaskBody(req, task, project, body);
+    }
     await task.save();
     await syncTask(task);
     await notifyAssignee(req, task, project);
@@ -494,7 +609,7 @@ export async function updateProjectTask(req: Request, res: Response, next: NextF
     }
     const previousOwner = String(task.ownerId);
     const previousMembers = [task.ownerId, ...task.assigneeIds].map(String);
-    applyTaskBody(task, project, (req.body || {}) as Record<string, unknown>);
+    await applyTaskBody(req, task, project, (req.body || {}) as Record<string, unknown>);
     const reassigned = String(task.ownerId) !== previousOwner;
     // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.
     if (reassigned && task.googleEventId) {
@@ -550,18 +665,15 @@ export async function saveProjectTemplate(req: Request, res: Response, next: Nex
   }
 }
 
-/** GET /projects/documents/:tool — propostas e briefings para ligar ao projeto (só título). */
+/** GET /projects/documents/:tool — propostas, briefings e roteiros para ligar ao projeto/demanda (só título). */
 export async function listLinkableDocuments(req: Request, res: Response, next: NextFunction) {
   try {
     const tool = req.params.tool;
-    if (tool !== "proposal" && tool !== "briefing") {
+    if (!isLinkableTool(tool)) {
       res.status(404).json({ error: "Ferramenta não encontrada." });
       return;
     }
-    const module = tool === "proposal" ? "propostas" : "briefing";
-    const level = req.access?.levels[module] || "none";
-    const scope = level === "all" || seesAllProjects(req) ? {} : { ownerId: req.user!._id };
-    const docs = await ToolDocument.find({ tool, ...scope }).select("title updatedAt data.leadId data.client.clientName").sort({ updatedAt: -1 }).limit(300).lean();
+    const docs = await ToolDocument.find({ tool, ...linkableDocScope(req, tool) }).select("title updatedAt data.leadId data.client.clientName").sort({ updatedAt: -1 }).limit(300).lean();
     res.json({
       data: docs.map((doc) => {
         const data = (doc.data || {}) as { leadId?: string; client?: { clientName?: string } };

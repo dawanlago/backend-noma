@@ -5,6 +5,10 @@ import {
   dayKey,
   dayStart,
   entryDuration,
+  entryTaskIds,
+  MAX_ENTRY_TASKS,
+  requestedTaskIds,
+  taskTitlesLabel,
   loadPct,
   overlapSec,
   parseRange,
@@ -142,5 +146,47 @@ describe("registro de tempo: visão da equipe", () => {
     expect(loadPct(1, 6 * 3600)).toBe(75);
     expect(loadPct(20, 0)).toBe(100);
     expect(loadPct(0, 20 * 3600, 5)).toBe(50);
+  });
+});
+
+describe("registro de tempo: demandas mencionadas", () => {
+  it("junta taskIds e o taskId antigo, sem repetir", () => {
+    expect(entryTaskIds({ taskId: "a", taskIds: ["a", "b"] })).toEqual(["a", "b"]);
+    expect(entryTaskIds({ taskId: "a" })).toEqual(["a"]);
+    expect(entryTaskIds({ taskIds: ["b", "c"] })).toEqual(["b", "c"]);
+    expect(entryTaskIds({})).toEqual([]);
+  });
+
+  it("lê taskIds ou taskId do corpo", () => {
+    expect(requestedTaskIds({})).toBeUndefined();
+    expect(requestedTaskIds({ projectId: "p" })).toBeUndefined();
+    expect(requestedTaskIds({ taskId: "a" })).toEqual(["a"]);
+    expect(requestedTaskIds({ taskId: "" })).toEqual([]);
+    expect(requestedTaskIds({ taskIds: [" a ", "b", "a", ""] })).toEqual(["a", "b"]);
+    expect(requestedTaskIds({ taskIds: [], taskId: "a" })).toEqual([]);
+    expect(requestedTaskIds({ taskIds: null })).toEqual([]);
+    const many = Array.from({ length: 15 }, (_, i) => `t${i}`);
+    expect(requestedTaskIds({ taskIds: many })).toHaveLength(MAX_ENTRY_TASKS);
+  });
+
+  it("rótulo com os títulos na ordem", () => {
+    const titles = new Map([
+      ["a", "[P02.12] Natal – ACN"],
+      ["b", "Teaser"],
+    ]);
+    expect(taskTitlesLabel(["a", "b", "x"], titles)).toBe("[P02.12] Natal – ACN, Teaser");
+    expect(taskTitlesLabel([], titles)).toBe("");
+  });
+
+  it("tempo conta inteiro para cada demanda mencionada", () => {
+    const day = rangeBounds("today", NOW);
+    const list = [
+      { userId: "u1", taskIds: ["a", "b"], taskId: "a", startedAt: at("2026-12-02T12:00:00Z"), endedAt: at("2026-12-02T13:00:00Z"), durationSec: 3600 },
+      { userId: "u1", taskId: "b", startedAt: at("2026-12-02T14:00:00Z"), endedAt: at("2026-12-02T14:30:00Z"), durationSec: 1800 },
+    ];
+    expect(sumBy(list, (entry) => entryTaskIds(entry), day.from, day.to, NOW)).toEqual([
+      { id: "b", sec: 5400 },
+      { id: "a", sec: 3600 },
+    ]);
   });
 });

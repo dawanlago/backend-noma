@@ -95,6 +95,9 @@ export interface TemplateDemand {
   type?: string;
   /** Dias após o início do projeto para o prazo da demanda (vazio = sem prazo). */
   offsetDays?: number | null;
+  /** Descrição (observações) e etapas (checklist) copiadas para a demanda criada. */
+  notes?: string;
+  steps?: string[];
 }
 
 export interface TemplatePhase {
@@ -121,10 +124,19 @@ export function sanitizeTemplatePhases(value: unknown): TemplatePhase[] {
           .map((demand) => {
             const raw = demand as Record<string, unknown>;
             const offset = raw.offsetDays === null || raw.offsetDays === undefined || raw.offsetDays === "" ? null : Math.round(Number(raw.offsetDays));
+            const steps = Array.isArray(raw.steps)
+              ? raw.steps
+                  .map((step) => (typeof step === "string" ? step : step && typeof step === "object" ? (step as { text?: unknown }).text : ""))
+                  .filter((step): step is string => typeof step === "string" && Boolean(step.trim()))
+                  .map((step) => step.trim().slice(0, 300))
+                  .slice(0, 100)
+              : [];
             return {
               title: String(raw.title).trim().slice(0, 200),
               type: typeof raw.type === "string" ? raw.type.trim().slice(0, 60) : "",
               offsetDays: offset === null || !Number.isFinite(offset) ? null : Math.min(3650, Math.max(0, offset)),
+              notes: typeof raw.notes === "string" ? raw.notes.trim().slice(0, 5000) : "",
+              steps,
             };
           }),
       };
@@ -153,8 +165,46 @@ export function buildTemplateTasks(
       type: demand.type || "",
       phaseId: phaseId ? String(phaseId) : undefined,
       dueDate: demand.offsetDays === null || demand.offsetDays === undefined ? "" : addDays(startDate, demand.offsetDays),
+      notes: demand.notes || "",
+      steps: (demand.steps || []).map((text) => ({ text, done: false })),
     }));
   });
+}
+
+function daysBetween(from: string, to: string) {
+  const a = /^(\d{4})-(\d{2})-(\d{2})$/.exec(from || "");
+  const b = /^(\d{4})-(\d{2})-(\d{2})$/.exec(to || "");
+  if (!a || !b) return null;
+  const diff = (Date.UTC(Number(b[1]), Number(b[2]) - 1, Number(b[3])) - Date.UTC(Number(a[1]), Number(a[2]) - 1, Number(a[3]))) / 86400000;
+  return diff >= 0 ? Math.min(3650, Math.round(diff)) : null;
+}
+
+/**
+ * Um cartão (projeto) existente vira modelo: as etapas com peso e as demandas de cada etapa
+ * (título, tipo, descrição e etapas da demanda, sem o "feito"). O prazo vira "dias após o início".
+ * Demandas sem etapa entram numa etapa "Demandas" no fim (só se houver alguma).
+ */
+export function projectToTemplatePhases(
+  phases: { _id: Types.ObjectId | string; name: string; weight: number }[],
+  tasks: { title: string; type?: string; notes?: string; dueDate?: string; phaseId?: unknown; steps?: { text: string }[]; createdAt?: Date | string }[],
+  startDate: string,
+): TemplatePhase[] {
+  const toDemand = (task: (typeof tasks)[number]): TemplateDemand => ({
+    title: task.title,
+    type: task.type || "",
+    offsetDays: task.dueDate ? daysBetween(startDate, task.dueDate) : null,
+    notes: task.notes || "",
+    steps: (task.steps || []).map((step) => step.text).filter(Boolean),
+  });
+  const known = new Set(phases.map((phase) => String(phase._id)));
+  const result: TemplatePhase[] = phases.map((phase) => ({
+    name: phase.name,
+    weight: phase.weight,
+    demands: tasks.filter((task) => task.phaseId && String(task.phaseId) === String(phase._id)).map(toDemand),
+  }));
+  const orphans = tasks.filter((task) => !task.phaseId || !known.has(String(task.phaseId)));
+  if (orphans.length) result.push({ name: "Demandas", weight: 1, demands: orphans.map(toDemand) });
+  return sanitizeTemplatePhases(result);
 }
 
 /** Resumo do modelo ("4 Reels + gestão de tráfego · mensal") quando o usuário não escreve um. */

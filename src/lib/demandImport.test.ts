@@ -1,0 +1,239 @@
+import { deflateRawSync } from "node:zlib";
+import { describe, expect, it } from "vitest";
+import {
+  detectDemandMapping,
+  excelSerialToDate,
+  googleSheetCsvUrl,
+  matchPerson,
+  matchPhase,
+  normalizeDemandRows,
+  parseCsv,
+  parseImportDate,
+  readTableFile,
+  readXlsx,
+  sanitizeMapping,
+  splitHeader,
+  splitSteps,
+} from "./demandImport";
+
+/** Zip mínimo (deflate) para montar um .xlsx de teste. */
+function zip(files: Record<string, string>): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const [name, content] of Object.entries(files)) {
+    const nameBuf = Buffer.from(name);
+    const raw = Buffer.from(content);
+    const data = deflateRawSync(raw);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, nameBuf, data);
+    centrals.push(central, nameBuf);
+    offset += 30 + nameBuf.length + data.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(Object.keys(files).length, 8);
+  end.writeUInt16LE(Object.keys(files).length, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, end]);
+}
+
+const XLSX = {
+  "xl/workbook.xml": `<workbook xmlns:r="r"><sheets><sheet name="Demandas" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+  "xl/_rels/workbook.xml.rels": `<Relationships><Relationship Id="rId1" Type="ws" Target="worksheets/sheet1.xml"/></Relationships>`,
+  "xl/sharedStrings.xml": `<sst><si><t>Título</t></si><si><t>Prazo</t></si><si><t>Responsável</t></si><si><r><t>Reels </t></r><r><t>&amp; stories</t></r></si></sst>`,
+  "xl/styles.xml": `<styleSheet><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/></numFmts><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164" applyNumberFormat="1"/></cellXfs></styleSheet>`,
+  "xl/worksheets/sheet1.xml": `<worksheet><sheetData>
+    <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row>
+    <row r="2"><c r="A2" t="s"><v>3</v></c><c r="B2" s="1"><v>46387</v></c><c r="C2" t="inlineStr"><is><t>Ana</t></is></c></row>
+    <row r="4"><c r="A4" t="str"><v>Sem prazo</v></c><c r="C4"><v>12</v></c></row>
+  </sheetData></worksheet>`,
+};
+
+describe("leitura da planilha", () => {
+  it("lê CSV com ponto e vírgula, aspas e quebra de linha dentro de aspas", () => {
+    const rows = parseCsv('Título;Descrição\n"Reels 1";"linha 1\nlinha 2"\n\nCarrossel;"diz ""oi"""');
+    expect(rows).toEqual([
+      { line: 1, cells: ["Título", "Descrição"] },
+      { line: 2, cells: ["Reels 1", "linha 1\nlinha 2"] },
+      { line: 5, cells: ["Carrossel", 'diz "oi"'] },
+    ]);
+  });
+
+  it("lê CSV com vírgula (exportação do Google)", () => {
+    expect(parseCsv("Título,Prazo\nVídeo,10/12/2026\n").map((row) => row.cells)).toEqual([
+      ["Título", "Prazo"],
+      ["Vídeo", "10/12/2026"],
+    ]);
+  });
+
+  it("lê a primeira aba do .xlsx: textos compartilhados, texto rico, inline e datas", () => {
+    const rows = readXlsx(zip(XLSX));
+    expect(rows).toEqual([
+      { line: 1, cells: ["Título", "Prazo", "Responsável"] },
+      { line: 2, cells: ["Reels & stories", "2026-12-31", "Ana"] },
+      { line: 4, cells: ["Sem prazo", "", "12"] },
+    ]);
+  });
+
+  it("escolhe o leitor pelo arquivo e recusa .xls antigo", () => {
+    expect(readTableFile("demandas.xlsx", zip(XLSX))[1].cells[1]).toBe("2026-12-31");
+    expect(readTableFile("demandas.csv", Buffer.from("Título\nA\n"))).toHaveLength(2);
+    expect(() => readTableFile("velho.xls", Buffer.from("x"))).toThrow(/xlsx/);
+    expect(() => readXlsx(Buffer.from("não é zip"))).toThrow();
+  });
+
+  it("converte número de série do Excel", () => {
+    expect(excelSerialToDate(46387)).toBe("2026-12-31");
+    expect(excelSerialToDate(0)).toBe("");
+  });
+});
+
+describe("link do Google Planilhas", () => {
+  it("vira o link de exportação CSV com a aba (gid)", () => {
+    const id = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    expect(googleSheetCsvUrl(`https://docs.google.com/spreadsheets/d/${id}/edit#gid=42`)).toBe(
+      `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&gid=42`,
+    );
+    expect(googleSheetCsvUrl(`https://docs.google.com/spreadsheets/d/${id}/edit?usp=sharing`)).toBe(
+      `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&gid=0`,
+    );
+    expect(googleSheetCsvUrl(`https://docs.google.com/spreadsheets/d/${id}/edit?gid=7#gid=7`)).toContain("gid=7");
+    expect(googleSheetCsvUrl("https://docs.google.com/spreadsheets/d/e/2PACX-abc_DEF/pubhtml")).toBe(
+      "https://docs.google.com/spreadsheets/d/e/2PACX-abc_DEF/pub?output=csv&gid=0",
+    );
+  });
+
+  it("recusa outros sites e links que não são de planilha", () => {
+    expect(googleSheetCsvUrl("https://evil.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit")).toBe("");
+    expect(googleSheetCsvUrl("http://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit")).toBe("");
+    expect(googleSheetCsvUrl("https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit")).toBe("");
+    expect(googleSheetCsvUrl("não é link")).toBe("");
+  });
+});
+
+describe("colunas", () => {
+  it("reconhece os nomes comuns (e 'Etapas da demanda' não confunde com 'Etapa')", () => {
+    expect(detectDemandMapping(["Título", "Descrição", "Prazo", "Responsável", "Etapa", "Etapas da demanda"])).toEqual({
+      title: 0,
+      notes: 1,
+      dueDate: 2,
+      owner: 3,
+      phase: 4,
+      steps: 5,
+    });
+    expect(detectDemandMapping(["Fase do projeto", "Nome da demanda", "E-mail", "Checklist"])).toMatchObject({ phase: 0, title: 1, owner: 2, steps: 3 });
+    expect(detectDemandMapping(["Coisa", "Outra"]).title).toBe(-1);
+  });
+
+  it("acha o cabeçalho mesmo com linhas antes", () => {
+    const { headers, body, mapping } = splitHeader([
+      { line: 1, cells: ["Planejamento de dezembro"] },
+      { line: 2, cells: ["Demanda", "Prazo"] },
+      { line: 3, cells: ["Reels", "01/12/2026"] },
+    ]);
+    expect(headers).toEqual(["Demanda", "Prazo"]);
+    expect(body).toHaveLength(1);
+    expect(mapping.title).toBe(0);
+  });
+
+  it("mapeamento do navegador: ignora índices inválidos e colunas repetidas", () => {
+    expect(sanitizeMapping({ title: 0, notes: 0, dueDate: 9, owner: "2", phase: -1, steps: "x" }, 3)).toEqual({
+      title: 0,
+      notes: -1,
+      dueDate: -1,
+      owner: 2,
+      phase: -1,
+      steps: -1,
+    });
+  });
+});
+
+describe("validação das linhas", () => {
+  const people = [
+    { _id: "u1", name: "Ana Souza", email: "ana@noma.com" },
+    { _id: "u2", name: "Bruno Lima", email: "bruno@noma.com" },
+    { _id: "u3", name: "Bruno Alves", email: "alves@noma.com" },
+  ];
+  const phases = [
+    { _id: "p1", name: "Edição" },
+    { _id: "p2", name: "Aprovação interna" },
+    { _id: "p3", name: "Finalizado" },
+  ];
+
+  it("datas: formatos brasileiros, ISO, série do Excel e erros", () => {
+    expect(parseImportDate("05/12/2026")).toEqual({ date: "2026-12-05" });
+    expect(parseImportDate("5/1/27")).toEqual({ date: "2027-01-05" });
+    expect(parseImportDate("2026-12-05")).toEqual({ date: "2026-12-05" });
+    expect(parseImportDate("46387")).toEqual({ date: "2026-12-31" });
+    expect(parseImportDate("")).toEqual({ date: "" });
+    expect(parseImportDate("31/02/2026").error).toBeTruthy();
+    expect(parseImportDate("amanhã").error).toMatch(/dd\/mm\/aaaa/);
+  });
+
+  it("pessoa por e-mail, nome, primeiro nome único (sem acento e maiúsculas)", () => {
+    expect(matchPerson("ANA@noma.com", people)?._id).toBe("u1");
+    expect(matchPerson("ana souza", people)?._id).toBe("u1");
+    expect(matchPerson("Ana", people)?._id).toBe("u1");
+    expect(matchPerson("Bruno", people)).toBeNull(); // dois Brunos
+    expect(matchPerson("Bruno Lima", people)?._id).toBe("u2");
+    expect(matchPerson("Carla", people)).toBeNull();
+  });
+
+  it("etapa por nome, número ou '2. Nome'", () => {
+    expect(matchPhase("edicao", phases)?._id).toBe("p1");
+    expect(matchPhase("2", phases)?._id).toBe("p2");
+    expect(matchPhase("2. Aprovação interna", phases)?._id).toBe("p2");
+    expect(matchPhase("3 - Finalizado", phases)?._id).toBe("p3");
+    expect(matchPhase("9", phases)).toBeNull();
+    expect(matchPhase("Gravação", phases)).toBeNull();
+  });
+
+  it("etapas da demanda separadas por ; ou linhas", () => {
+    expect(splitSteps("Roteiro; Gravação ;; - Edição\n• Envio")).toEqual(["Roteiro", "Gravação", "Edição", "Envio"]);
+    expect(splitSteps("")).toEqual([]);
+  });
+
+  it("monta as linhas com erros por linha", () => {
+    const mapping = { title: 0, notes: 1, dueDate: 2, owner: 3, phase: 4, steps: 5 };
+    const rows = normalizeDemandRows(
+      [
+        { line: 2, cells: ["Reels 1", "Gancho forte", "10/12/2026", "ana@noma.com", "Edição", "Roteiro;Gravação"] },
+        { line: 3, cells: ["", "", "32/12/2026", "Carla", "Gravação", ""] },
+        { line: 4, cells: ["Carrossel"] },
+      ],
+      mapping,
+      people,
+      phases,
+    );
+    expect(rows[0]).toEqual({
+      line: 2,
+      title: "Reels 1",
+      notes: "Gancho forte",
+      dueDate: "2026-12-10",
+      ownerId: "u1",
+      ownerName: "Ana Souza",
+      phaseId: "p1",
+      phaseName: "Edição",
+      steps: ["Roteiro", "Gravação"],
+      errors: [],
+    });
+    expect(rows[1].errors).toHaveLength(4);
+    expect(rows[1].errors.join(" ")).toMatch(/Sem título.*Prazo inválido.*Carla.*Gravação/);
+    expect(rows[2]).toMatchObject({ title: "Carrossel", ownerId: "", phaseId: "", dueDate: "", steps: [], errors: [] });
+  });
+});

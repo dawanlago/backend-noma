@@ -1,0 +1,482 @@
+/*
+ * Importar demandas de planilha para um projeto (CSV, Excel .xlsx ou link do Google Planilhas).
+ *
+ * O servidor lê o arquivo (ou baixa o CSV do Google), devolve a tabela com as colunas
+ * reconhecidas e, na prévia e na importação, valida cada linha: título, descrição, prazo,
+ * responsável (nome ou e-mail), etapa do projeto (nome ou número) e etapas da demanda
+ * separadas por ";".
+ */
+import { inflateRawSync } from "node:zlib";
+
+/** Máximo de linhas por importação. */
+export const DEMAND_IMPORT_MAX_ROWS = 500;
+/** Tamanho máximo do arquivo/planilha (5 MB). */
+export const DEMAND_IMPORT_MAX_BYTES = 5 * 1024 * 1024;
+
+export const DEMAND_IMPORT_FIELDS = ["title", "notes", "dueDate", "owner", "phase", "steps"] as const;
+export type DemandImportField = (typeof DEMAND_IMPORT_FIELDS)[number];
+export type DemandImportMapping = Record<DemandImportField, number>;
+
+/** Nomes de cabeçalho reconhecidos (sem acento, minúsculas). */
+const ALIASES: Record<DemandImportField, string[]> = {
+  title: ["titulo", "título", "demanda", "nome", "tarefa", "atividade", "title", "nome da demanda", "titulo da demanda"],
+  notes: ["descricao", "observacoes", "observacao", "obs", "detalhes", "notas", "description", "notes", "briefing"],
+  dueDate: ["prazo", "data", "entrega", "data de entrega", "prazo de entrega", "vencimento", "due date", "deadline"],
+  owner: ["responsavel", "responsaveis", "dono", "e-mail", "email", "pessoa", "owner", "assignee", "quem"],
+  phase: ["etapa", "fase", "etapa do projeto", "fase do projeto", "coluna", "phase", "stage"],
+  steps: ["etapas da demanda", "checklist", "etapas", "subtarefas", "passos", "steps", "itens"],
+};
+
+export function fold(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/* ---------- Leitura: CSV ---------- */
+
+export interface TableRow {
+  /** Linha na planilha (para o usuário achar). */
+  line: number;
+  cells: string[];
+}
+
+/** Texto do arquivo: UTF-8, ou Latin-1/Windows-1252 (CSV salvo pelo Excel em português). */
+export function decodeText(buffer: Buffer): string {
+  const utf8 = buffer.toString("utf8");
+  return (utf8.includes("�") ? buffer.toString("latin1") : utf8).replace(/^﻿/, "");
+}
+
+/** Separador mais provável (; , ou tab): o que mais aparece fora de aspas nas primeiras linhas. */
+function detectDelimiter(text: string): string {
+  const lines = text.split(/\r?\n/).filter((item) => item.trim()).slice(0, 10);
+  let best = ",";
+  let bestCount = 0;
+  for (const candidate of [";", ",", "\t"]) {
+    for (const line of lines) {
+      let count = 0;
+      let quoted = false;
+      for (const char of line) {
+        if (char === '"') quoted = !quoted;
+        else if (!quoted && char === candidate) count += 1;
+      }
+      if (count > bestCount) {
+        best = candidate;
+        bestCount = count;
+      }
+    }
+  }
+  return best;
+}
+
+/** CSV em linhas e células (aspas, aspas duplas escapadas e quebras de linha dentro de aspas). */
+export function parseCsv(text: string): TableRow[] {
+  const delimiter = detectDelimiter(text);
+  const rows: TableRow[] = [];
+  let cells: string[] = [];
+  let cell = "";
+  let quoted = false;
+  let line = 1;
+  let rowLine = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (quoted) {
+      if (char === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else quoted = false;
+      } else {
+        if (char === "\n") line += 1;
+        cell += char;
+      }
+      continue;
+    }
+    if (char === '"' && cell.trim() === "") {
+      cell = "";
+      quoted = true;
+    } else if (char === delimiter) {
+      cells.push(cell);
+      cell = "";
+    } else if (char === "\n" || char === "\r") {
+      if (char === "\r" && text[i + 1] === "\n") i += 1;
+      cells.push(cell);
+      rows.push({ cells, line: rowLine });
+      cells = [];
+      cell = "";
+      line += 1;
+      rowLine = line;
+    } else cell += char;
+  }
+  if (cell || cells.length) {
+    cells.push(cell);
+    rows.push({ cells, line: rowLine });
+  }
+  return rows.map((row) => ({ ...row, cells: row.cells.map((item) => item.trim()) })).filter((row) => row.cells.some(Boolean));
+}
+
+/* ---------- Leitura: Excel (.xlsx) ---------- */
+
+/** Arquivos de um .zip (só os nomes pedidos), com limite de tamanho descompactado. */
+export function unzip(buffer: Buffer, wanted: (name: string) => boolean): Map<string, Buffer> {
+  const files = new Map<string, Buffer>();
+  let eocd = -1;
+  for (let i = buffer.length - 22; i >= Math.max(0, buffer.length - 65557); i -= 1) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("Arquivo Excel inválido.");
+  const entries = buffer.readUInt16LE(eocd + 10);
+  let offset = buffer.readUInt32LE(eocd + 16);
+  for (let n = 0; n < entries; n += 1) {
+    if (offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== 0x02014b50) throw new Error("Arquivo Excel inválido.");
+    const method = buffer.readUInt16LE(offset + 10);
+    const compressed = buffer.readUInt32LE(offset + 20);
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    const local = buffer.readUInt32LE(offset + 42);
+    const name = buffer.subarray(offset + 46, offset + 46 + nameLength).toString("utf8");
+    offset += 46 + nameLength + extraLength + commentLength;
+    if (!wanted(name)) continue;
+    if (local + 30 > buffer.length || buffer.readUInt32LE(local) !== 0x04034b50) throw new Error("Arquivo Excel inválido.");
+    const start = local + 30 + buffer.readUInt16LE(local + 26) + buffer.readUInt16LE(local + 28);
+    const data = buffer.subarray(start, start + compressed);
+    if (method === 0) files.set(name, Buffer.from(data));
+    else if (method === 8) files.set(name, inflateRawSync(data, { maxOutputLength: 64 * 1024 * 1024 }));
+  }
+  return files;
+}
+
+function decodeXml(value: string): string {
+  return value
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number(dec)))
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+/** Texto de um nó com <t> (texto simples ou rico); ignora a fonética (<rPh>). */
+function xmlText(fragment: string): string {
+  const clean = fragment.replace(/<(?:\w+:)?rPh\b[\s\S]*?<\/(?:\w+:)?rPh>/g, "");
+  let out = "";
+  for (const match of clean.matchAll(/<(?:\w+:)?t\b[^>]*>([\s\S]*?)<\/(?:\w+:)?t>/g)) out += match[1];
+  return decodeXml(out);
+}
+
+function attr(attrs: string, name: string): string {
+  const match = new RegExp(`\\b${name}="([^"]*)"`).exec(attrs);
+  return match ? decodeXml(match[1]) : "";
+}
+
+function columnIndex(ref: string): number {
+  const letters = /^[A-Z]+/i.exec(ref)?.[0].toUpperCase() || "";
+  let index = 0;
+  for (const letter of letters) index = index * 26 + (letter.charCodeAt(0) - 64);
+  return index - 1;
+}
+
+/** Número de série do Excel (dias desde 30/12/1899) em AAAA-MM-DD. */
+export function excelSerialToDate(serial: number): string {
+  if (!Number.isFinite(serial) || serial < 1 || serial > 2958465) return "";
+  return new Date(Date.UTC(1899, 11, 30) + Math.floor(serial) * 86400000).toISOString().slice(0, 10);
+}
+
+/** Formatos de data embutidos do Excel (sem os só de hora). */
+const BUILTIN_DATE_FORMATS = new Set([14, 15, 16, 17, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58]);
+
+/** Índices de estilo (atributo `s` da célula) que são datas. */
+function dateStyles(stylesXml: string): Set<number> {
+  const custom = new Map<number, string>();
+  for (const match of stylesXml.matchAll(/<(?:\w+:)?numFmt\b([^>]*)\/?>/g)) custom.set(Number(attr(match[1], "numFmtId")), attr(match[1], "formatCode"));
+  const isDate = (id: number) => {
+    if (BUILTIN_DATE_FORMATS.has(id)) return true;
+    const code = custom.get(id);
+    if (!code) return false;
+    const plain = code.replace(/"[^"]*"/g, "").replace(/\[[^\]]*\]/g, "").toLowerCase();
+    return /[dy]/.test(plain);
+  };
+  const result = new Set<number>();
+  const xfs = /<(?:\w+:)?cellXfs\b[^>]*>([\s\S]*?)<\/(?:\w+:)?cellXfs>/.exec(stylesXml)?.[1] || "";
+  let index = 0;
+  for (const match of xfs.matchAll(/<(?:\w+:)?xf\b([^>]*?)(?:\/>|>[\s\S]*?<\/(?:\w+:)?xf>)/g)) {
+    if (isDate(Number(attr(match[1], "numFmtId")))) result.add(index);
+    index += 1;
+  }
+  return result;
+}
+
+/** Primeira aba de um .xlsx em linhas e células (datas viram AAAA-MM-DD). */
+export function readXlsx(buffer: Buffer): TableRow[] {
+  const files = unzip(buffer, (name) => /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|styles\.xml|worksheets\/[^/]+\.xml)$/.test(name));
+  const workbook = files.get("xl/workbook.xml")?.toString("utf8") || "";
+  const rels = files.get("xl/_rels/workbook.xml.rels")?.toString("utf8") || "";
+  const firstSheet = /<(?:\w+:)?sheet\b([^>]*)\/?>/.exec(workbook);
+  const relId = firstSheet ? attr(firstSheet[1], "r:id") : "";
+  let target = "";
+  for (const match of rels.matchAll(/<Relationship\b([^>]*)\/?>/g)) {
+    if (attr(match[1], "Id") === relId) target = attr(match[1], "Target");
+  }
+  const sheetPath = target ? (target.startsWith("/") ? target.slice(1) : `xl/${target.replace(/^\.\//, "")}`) : "";
+  const sheetName = files.has(sheetPath) ? sheetPath : [...files.keys()].filter((name) => name.startsWith("xl/worksheets/")).sort()[0];
+  const sheet = sheetName ? files.get(sheetName)?.toString("utf8") : "";
+  if (!sheet) throw new Error("Não encontramos nenhuma aba nessa planilha.");
+
+  const shared: string[] = [];
+  const sharedXml = files.get("xl/sharedStrings.xml")?.toString("utf8") || "";
+  for (const match of sharedXml.matchAll(/<(?:\w+:)?si\b[^>]*>([\s\S]*?)<\/(?:\w+:)?si>/g)) shared.push(xmlText(match[1]));
+  const dates = dateStyles(files.get("xl/styles.xml")?.toString("utf8") || "");
+
+  const rows: TableRow[] = [];
+  let lastRow = 0;
+  for (const rowMatch of sheet.matchAll(/<(?:\w+:)?row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?row>)/g)) {
+    const line = Number(attr(rowMatch[1], "r")) || lastRow + 1;
+    lastRow = line;
+    const cells: string[] = [];
+    let nextColumn = 0;
+    for (const cellMatch of (rowMatch[2] || "").matchAll(/<(?:\w+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?c>)/g)) {
+      const attrs = cellMatch[1];
+      const inner = cellMatch[2] || "";
+      const ref = attr(attrs, "r");
+      const column = ref ? columnIndex(ref) : nextColumn;
+      nextColumn = column + 1;
+      const type = attr(attrs, "t");
+      const raw = /<(?:\w+:)?v\b[^>]*>([\s\S]*?)<\/(?:\w+:)?v>/.exec(inner)?.[1];
+      let value = "";
+      if (type === "s") value = shared[Number(raw)] ?? "";
+      else if (type === "inlineStr") value = xmlText(inner);
+      else if (type === "b") value = raw === "1" ? "VERDADEIRO" : "FALSO";
+      else if (raw !== undefined) {
+        value = decodeXml(raw);
+        const style = Number(attr(attrs, "s"));
+        if (type !== "str" && type !== "e" && dates.has(style) && value) value = excelSerialToDate(Number(value)) || value;
+      }
+      while (cells.length < column) cells.push("");
+      cells[column] = value.trim();
+    }
+    if (cells.some(Boolean)) rows.push({ line, cells });
+  }
+  return rows;
+}
+
+/** Lê o arquivo enviado (CSV/TSV/TXT ou XLSX). */
+export function readTableFile(fileName: string, buffer: Buffer): TableRow[] {
+  if (/\.(xls|ods|numbers)$/i.test(fileName)) throw new Error("Formato não suportado: salve a planilha como .xlsx ou .csv.");
+  const isZip = buffer.length > 4 && buffer.readUInt32LE(0) === 0x04034b50;
+  if (/\.xlsx$/i.test(fileName) || isZip) return readXlsx(buffer);
+  return parseCsv(decodeText(buffer));
+}
+
+/* ---------- Google Planilhas ---------- */
+
+/**
+ * Link de uma planilha do Google → link de exportação em CSV da aba indicada (gid).
+ * Aceita o link de edição/compartilhamento e o de "publicar na Web". Devolve "" se não for do Google.
+ */
+export function googleSheetCsvUrl(input: string): string {
+  let url: URL;
+  try {
+    url = new URL(input.trim());
+  } catch {
+    return "";
+  }
+  if (url.protocol !== "https:" || url.hostname !== "docs.google.com") return "";
+  const gid = /^\d+$/.test(url.searchParams.get("gid") || "") ? url.searchParams.get("gid")! : /gid=(\d+)/.exec(url.hash)?.[1] || "0";
+  const published = /^\/spreadsheets\/d\/e\/([\w-]+)/.exec(url.pathname);
+  if (published) return `https://docs.google.com/spreadsheets/d/e/${published[1]}/pub?output=csv&gid=${gid}`;
+  const id = /^\/spreadsheets\/d\/([\w-]{20,})/.exec(url.pathname)?.[1];
+  if (!id) return "";
+  return `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&gid=${gid}`;
+}
+
+/* ---------- Colunas ---------- */
+
+/** Coluna de cada campo pelo nome do cabeçalho (nomes exatos primeiro, depois o mais parecido). */
+export function detectDemandMapping(headers: string[]): DemandImportMapping {
+  const mapping = Object.fromEntries(DEMAND_IMPORT_FIELDS.map((field) => [field, -1])) as DemandImportMapping;
+  const folded = headers.map(fold);
+  const used = new Set<number>();
+  // "Etapas da demanda" antes de "Etapa" (o nome mais específico ganha).
+  const order: DemandImportField[] = ["steps", "title", "notes", "dueDate", "owner", "phase"];
+  for (const field of order) {
+    const aliases = ALIASES[field].map(fold);
+    const index = folded.findIndex((header, i) => !used.has(i) && aliases.includes(header));
+    if (index >= 0) {
+      mapping[field] = index;
+      used.add(index);
+    }
+  }
+  folded.forEach((header, index) => {
+    if (used.has(index) || !header) return;
+    let best: { field: DemandImportField; size: number } | null = null;
+    for (const field of order) {
+      if (mapping[field] >= 0) continue;
+      for (const alias of ALIASES[field].map(fold)) {
+        if (alias.length > 3 && header.includes(alias) && (!best || alias.length > best.size)) best = { field, size: alias.length };
+      }
+    }
+    if (best) {
+      mapping[best.field] = index;
+      used.add(index);
+    }
+  });
+  return mapping;
+}
+
+/** Cabeçalho: a primeira das 10 primeiras linhas em que reconhecemos o título (senão, a primeira). */
+export function splitHeader(rows: TableRow[]) {
+  let headerIndex = rows.slice(0, 10).findIndex((row) => detectDemandMapping(row.cells).title >= 0);
+  if (headerIndex < 0) headerIndex = 0;
+  const headers = (rows[headerIndex]?.cells || []).map((header, index) => header || `Coluna ${index + 1}`);
+  return { headers, body: rows.slice(headerIndex + 1), mapping: detectDemandMapping(rows[headerIndex]?.cells || []) };
+}
+
+/** Mapeamento enviado pelo navegador: só índices válidos e sem repetir coluna. */
+export function sanitizeMapping(value: unknown, columns: number): DemandImportMapping {
+  const raw = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  const used = new Set<number>();
+  const mapping = {} as DemandImportMapping;
+  for (const field of DEMAND_IMPORT_FIELDS) {
+    const index = Math.round(Number(raw[field]));
+    const ok = Number.isInteger(index) && index >= 0 && index < columns && !used.has(index);
+    mapping[field] = ok ? index : -1;
+    if (ok) used.add(index);
+  }
+  return mapping;
+}
+
+/* ---------- Validação das linhas ---------- */
+
+/** Prazo: dd/mm/aaaa, dd/mm/aa, dd-mm-aaaa, aaaa-mm-dd ou número de série do Excel. */
+export function parseImportDate(value: string): { date: string; error?: string } {
+  const text = value.trim();
+  if (!text) return { date: "" };
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let match = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/.exec(text);
+  if (match) [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  else if ((match = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2}|\d{4})(?:\s.*)?$/.exec(text))) {
+    [day, month, year] = [Number(match[1]), Number(match[2]), Number(match[3])];
+    if (year < 100) year += 2000;
+  } else if (/^\d{4,6}(?:[.,]\d+)?$/.test(text)) {
+    const date = excelSerialToDate(Number(text.replace(",", ".")));
+    return date ? { date } : { date: "", error: `Prazo inválido: "${text}"` };
+  } else return { date: "", error: `Prazo inválido: "${text}" (use dd/mm/aaaa)` };
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (month < 1 || month > 12 || check.getUTCDate() !== day || year < 2000 || year > 2100) return { date: "", error: `Prazo inválido: "${text}"` };
+  return { date: check.toISOString().slice(0, 10) };
+}
+
+export interface ImportPerson {
+  _id: string;
+  name: string;
+  email?: string;
+}
+
+export interface ImportPhase {
+  _id: string;
+  name: string;
+}
+
+/** Pessoa pelo e-mail, nome completo ou, se for única, pelo primeiro nome / começo do nome. */
+export function matchPerson(value: string, people: ImportPerson[]): ImportPerson | null {
+  const key = fold(value);
+  if (!key) return null;
+  const byEmail = people.find((person) => person.email && fold(person.email) === key);
+  if (byEmail) return byEmail;
+  const exact = people.filter((person) => fold(person.name) === key);
+  if (exact.length === 1) return exact[0];
+  const partial = people.filter((person) => {
+    const name = fold(person.name);
+    return name.startsWith(`${key} `) || name.split(" ")[0] === key;
+  });
+  return partial.length === 1 ? partial[0] : null;
+}
+
+/** Etapa do projeto pelo nome ("Edição"), pelo número ("2") ou pelos dois ("2. Aprovação interna"). */
+export function matchPhase(value: string, phases: ImportPhase[]): ImportPhase | null {
+  const key = fold(value);
+  if (!key) return null;
+  const exact = phases.find((phase) => fold(phase.name) === key);
+  if (exact) return exact;
+  const numbered = /^(\d{1,2})(?:\s*[.)\-:]\s*(.*))?$/.exec(key);
+  if (numbered) {
+    const byIndex = phases[Number(numbered[1]) - 1];
+    if (byIndex && (!numbered[2] || fold(byIndex.name) === numbered[2])) return byIndex;
+    if (numbered[2]) return phases.find((phase) => fold(phase.name) === numbered[2]) || null;
+  }
+  return null;
+}
+
+/** "Roteiro; Gravação; Edição" → etapas da demanda (também aceita uma por linha). */
+export function splitSteps(value: string): string[] {
+  return value
+    .split(/[;\n]/)
+    .map((item) => item.trim().replace(/^[-•*]\s*/, ""))
+    .filter(Boolean)
+    .map((item) => item.slice(0, 300))
+    .slice(0, 100);
+}
+
+export interface DemandImportRow {
+  line: number;
+  title: string;
+  notes: string;
+  dueDate: string;
+  ownerId: string;
+  ownerName: string;
+  phaseId: string;
+  phaseName: string;
+  steps: string[];
+  errors: string[];
+}
+
+/** Valida as linhas com o mapeamento escolhido. Responsável vazio = quem importa; etapa vazia = sem etapa. */
+export function normalizeDemandRows(rows: TableRow[], mapping: DemandImportMapping, people: ImportPerson[], phases: ImportPhase[]): DemandImportRow[] {
+  const cell = (row: TableRow, field: DemandImportField) => (mapping[field] >= 0 ? String(row.cells[mapping[field]] ?? "").trim() : "");
+  return rows.map((row) => {
+    const errors: string[] = [];
+    const title = cell(row, "title").replace(/\s+/g, " ").slice(0, 200);
+    if (!title) errors.push("Sem título");
+    const due = parseImportDate(cell(row, "dueDate"));
+    if (due.error) errors.push(due.error);
+    const ownerText = cell(row, "owner");
+    const owner = ownerText ? matchPerson(ownerText, people) : null;
+    if (ownerText && !owner) errors.push(`Responsável não encontrado: "${ownerText}"`);
+    const phaseText = cell(row, "phase");
+    const phase = phaseText ? matchPhase(phaseText, phases) : null;
+    if (phaseText && !phase) errors.push(`Etapa não existe no projeto: "${phaseText}"`);
+    return {
+      line: row.line,
+      title,
+      notes: cell(row, "notes").slice(0, 5000),
+      dueDate: due.date,
+      ownerId: owner?._id || "",
+      ownerName: owner?.name || "",
+      phaseId: phase?._id || "",
+      phaseName: phase?.name || "",
+      steps: splitSteps(cell(row, "steps")),
+      errors,
+    };
+  });
+}
+
+/** Linhas que chegam do navegador ({ line, cells }), limpas. */
+export function sanitizeTableRows(value: unknown): TableRow[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item): item is { line?: unknown; cells?: unknown } => Boolean(item) && typeof item === "object")
+    .map((item, index) => ({
+      line: Number.isInteger(item.line) && Number(item.line) > 0 ? Number(item.line) : index + 2,
+      cells: Array.isArray(item.cells) ? item.cells.slice(0, 50).map((cell) => (cell === null || cell === undefined ? "" : String(cell).slice(0, 5000))) : [],
+    }));
+}

@@ -10,6 +10,10 @@ export interface IOrganization extends Document {
   /** A primeira empresa (dona dos dados de antes da separação). Só uma pode ter. */
   isPrimary: boolean;
   order: number;
+  /** "empresa" (estrutura completa) ou "pessoal" (pessoa física, com os módulos escolhidos). */
+  kind: "empresa" | "pessoal";
+  /** Módulos ativos de uma conta pessoal (empresa ignora: tem todos). */
+  modules: string[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -22,6 +26,8 @@ const OrganizationSchema = new Schema<IOrganization>(
     isActive: { type: Boolean, default: true },
     isPrimary: { type: Boolean, default: false },
     order: { type: Number, default: 0 },
+    kind: { type: String, enum: ["empresa", "pessoal"], default: "empresa" },
+    modules: { type: [String], default: [] },
   },
   { timestamps: true },
 );

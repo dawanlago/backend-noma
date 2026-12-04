@@ -11,12 +11,15 @@ import {
   dayKey,
   dayStart,
   entryDuration,
+  entryTaskIds,
   isDateKey,
   loadPct,
   overlapSec,
   parseRange,
   rangeBounds,
+  requestedTaskIds,
   sumBy,
+  taskTitlesLabel,
   teamStatus,
   totalSec,
 } from "../lib/timeTracking";
@@ -71,23 +74,28 @@ async function canAccessLead(req: Request, id: string) {
 
 interface Links {
   projectId?: Types.ObjectId;
+  /** = taskIds[0] (compatibilidade). */
   taskId?: Types.ObjectId;
+  taskIds: Types.ObjectId[];
   leadId?: Types.ObjectId;
 }
 
-/** Valida projeto/atividade/negociação do corpo. A atividade completa o projeto e a negociação dela. */
+/**
+ * Valida projeto/demandas/negociação do corpo (`taskIds` ou `taskId`).
+ * A primeira demanda (com projeto) completa o projeto e a negociação do registro.
+ */
 async function resolveLinks(req: Request, body: Record<string, unknown>): Promise<Links> {
-  const links: Links = {};
-  const taskId = str(body.taskId);
+  const links: Links = { taskIds: [] };
   const projectId = str(body.projectId);
   const leadId = str(body.leadId);
-  if (taskId) {
+  for (const taskId of requestedTaskIds(body) || []) {
     const task = await findAccessibleTask(req, taskId);
     if (!task) throw new TimeError(404, "Atividade não encontrada.");
-    links.taskId = task._id;
-    if (task.projectId) links.projectId = task.projectId;
-    if (task.leadId) links.leadId = task.leadId;
+    links.taskIds.push(task._id);
+    if (task.projectId && !links.projectId) links.projectId = task.projectId;
+    if (task.leadId && !links.leadId) links.leadId = task.leadId;
   }
+  links.taskId = links.taskIds[0];
   if (projectId && !links.projectId) {
     if (!(await canAccessProject(req, projectId))) throw new TimeError(404, "Projeto não encontrado.");
     links.projectId = new Types.ObjectId(projectId);
@@ -112,7 +120,9 @@ async function readScope(req: Request): Promise<Record<string, unknown>> {
   let shared = seesAllTime(req);
   if (taskId) {
     if (!isValidObjectId(taskId)) throw new TimeError(400, "Atividade inválida.");
-    filter.taskId = new Types.ObjectId(taskId);
+    const id = new Types.ObjectId(taskId);
+    // Registros antigos têm só taskId; os novos listam todas as demandas em taskIds.
+    filter.$and = [{ $or: [{ taskId: id }, { taskIds: id }] }];
     if (!shared && (await findAccessibleTask(req, taskId))) shared = true;
   }
   if (projectId) {
@@ -130,29 +140,39 @@ function writeScope(req: Request): Record<string, unknown> {
   return seesAllTime(req) ? {} : { userId: req.user!._id };
 }
 
-type LeanEntry = Pick<ITimeEntry, "userId" | "projectId" | "taskId" | "leadId" | "startedAt" | "endedAt" | "durationSec"> & {
+type LeanEntry = Pick<ITimeEntry, "userId" | "projectId" | "taskId" | "taskIds" | "leadId" | "startedAt" | "endedAt" | "durationSec"> & {
   _id: unknown;
   [key: string]: unknown;
 };
 
-/** Nome do projeto, título da atividade e foto de quem trabalhou. */
+/** Nome do projeto, demandas mencionadas (títulos), título da primeira e foto de quem trabalhou. */
 async function decorate<T extends LeanEntry>(entries: T[], now = new Date()) {
-  const ids = (key: "projectId" | "taskId" | "userId") => [...new Set(entries.map((entry) => (entry[key] ? String(entry[key]) : "")).filter(Boolean))];
+  const ids = (key: "projectId" | "userId") => [...new Set(entries.map((entry) => (entry[key] ? String(entry[key]) : "")).filter(Boolean))];
+  const taskIds = [...new Set(entries.flatMap((entry) => entryTaskIds(entry)))];
   const [projects, tasks, users] = await Promise.all([
     ids("projectId").length ? Project.find({ _id: { $in: ids("projectId") } }).select("name clientName").lean() : [],
-    ids("taskId").length ? Task.find({ _id: { $in: ids("taskId") } }).select("title").lean() : [],
+    taskIds.length ? Task.find({ _id: { $in: taskIds } }).select("title projectId done").lean() : [],
     ids("userId").length ? User.find({ _id: { $in: ids("userId") } }).select("name avatarUrl").lean() : [],
   ]);
   const projectNames = new Map(projects.map((item) => [String(item._id), item.name]));
-  const taskTitles = new Map(tasks.map((item) => [String(item._id), item.title]));
+  const taskById = new Map(tasks.map((item) => [String(item._id), item]));
   const people = new Map(users.map((item) => [String(item._id), item]));
-  return entries.map((entry) => ({
-    ...entry,
-    durationSec: entryDuration(entry, now),
-    projectName: entry.projectId ? projectNames.get(String(entry.projectId)) || "" : "",
-    taskTitle: entry.taskId ? taskTitles.get(String(entry.taskId)) || "" : "",
-    userAvatar: people.get(String(entry.userId))?.avatarUrl || "",
-  }));
+  return entries.map((entry) => {
+    const ids = entryTaskIds(entry);
+    return {
+      ...entry,
+      taskIds: ids,
+      durationSec: entryDuration(entry, now),
+      projectName: entry.projectId ? projectNames.get(String(entry.projectId)) || "" : "",
+      taskTitle: ids[0] ? taskById.get(ids[0])?.title || "" : "",
+      /** Demandas mencionadas (as removidas saem da lista). */
+      tasks: ids.flatMap((id) => {
+        const task = taskById.get(id);
+        return task ? [{ _id: id, title: task.title, projectId: task.projectId ? String(task.projectId) : "", done: Boolean(task.done) }] : [];
+      }),
+      userAvatar: people.get(String(entry.userId))?.avatarUrl || "",
+    };
+  });
 }
 
 async function decorateOne(entry: ITimeEntry | null) {
@@ -308,10 +328,11 @@ export async function updateEntry(req: Request, res: Response, next: NextFunctio
     const entry = await TimeEntry.findOne({ _id: req.params.id, ...writeScope(req) });
     if (!entry) throw new TimeError(404, "Registro não encontrado.");
     const body = (req.body || {}) as Record<string, unknown>;
-    if (["projectId", "taskId", "leadId"].some((key) => key in body)) {
+    if (["projectId", "taskId", "taskIds", "leadId"].some((key) => key in body)) {
       const links = await resolveLinks(req, body);
       entry.set("projectId", links.projectId);
       entry.set("taskId", links.taskId);
+      entry.set("taskIds", links.taskIds);
       entry.set("leadId", links.leadId);
     }
     if (typeof body.label === "string") entry.label = str(body.label).slice(0, 80);
@@ -369,7 +390,7 @@ export async function getSummary(req: Request, res: Response, next: NextFunction
 
     const { from, to } = bounds;
     const projectTotals = sumBy(entries, (entry) => (entry.projectId ? String(entry.projectId) : entry.label ? `label:${entry.label}` : ""), from, to, now);
-    const taskTotals = sumBy(entries, (entry) => entry.taskId, from, to, now);
+    const taskTotals = sumBy(entries, (entry) => entryTaskIds(entry), from, to, now);
     const userTotals = sumBy(entries, (entry) => entry.userId, from, to, now);
     const running = entries.filter((entry) => !entry.endedAt);
     for (const entry of running) {
@@ -378,7 +399,7 @@ export async function getSummary(req: Request, res: Response, next: NextFunction
 
     const projectIds = projectTotals.map((item) => item.id).filter((id) => !id.startsWith("label:"));
     const runningProjectIds = running.map((entry) => (entry.projectId ? String(entry.projectId) : "")).filter(Boolean);
-    const taskIds = [...new Set([...taskTotals.map((item) => item.id), ...running.map((entry) => (entry.taskId ? String(entry.taskId) : "")).filter(Boolean)])];
+    const taskIds = [...new Set([...taskTotals.map((item) => item.id), ...running.flatMap((entry) => entryTaskIds(entry))])];
     const [projects, tasks, users] = await Promise.all([
       Project.find({ _id: { $in: [...new Set([...projectIds, ...runningProjectIds])] } }).select("name").lean(),
       taskIds.length ? Task.find({ _id: { $in: taskIds } }).select("title").lean() : [],
@@ -413,7 +434,8 @@ export async function getSummary(req: Request, res: Response, next: NextFunction
             running: live
               ? {
                   projectName: live.projectId ? projectNames.get(String(live.projectId)) || "" : live.label || "",
-                  taskTitle: live.taskId ? taskTitles.get(String(live.taskId)) || "" : "",
+                  taskTitle: taskTitlesLabel(entryTaskIds(live), taskTitles),
+                  tasks: entryTaskIds(live).flatMap((id) => (taskTitles.has(id) ? [{ _id: id, title: taskTitles.get(id)! }] : [])),
                   startedAt: live.startedAt,
                 }
               : null,
@@ -469,7 +491,7 @@ export async function getTeam(req: Request, res: Response, next: NextFunction) {
     const running = entries.filter((entry) => !entry.endedAt);
     const [projects, tasks] = await Promise.all([
       Project.find({ _id: { $in: running.map((entry) => (entry.projectId ? String(entry.projectId) : "")).filter(Boolean) } }).select("name").lean(),
-      Task.find({ _id: { $in: running.map((entry) => (entry.taskId ? String(entry.taskId) : "")).filter(Boolean) } }).select("title").lean(),
+      Task.find({ _id: { $in: running.flatMap((entry) => entryTaskIds(entry)) } }).select("title").lean(),
     ]);
     const projectNames = new Map(projects.map((item) => [String(item._id), item.name]));
     const taskTitles = new Map(tasks.map((item) => [String(item._id), item.title]));
@@ -495,7 +517,9 @@ export async function getTeam(req: Request, res: Response, next: NextFunction) {
         current: live
           ? {
               projectName: live.projectId ? projectNames.get(String(live.projectId)) || "" : live.label || "",
-              taskTitle: live.taskId ? taskTitles.get(String(live.taskId)) || "" : live.description || "",
+              // Demandas mencionadas ao iniciar o timer ("Natal – ACN, Teaser"); sem elas, a descrição.
+              taskTitle: taskTitlesLabel(entryTaskIds(live), taskTitles) || live.description || "",
+              tasks: entryTaskIds(live).flatMap((id) => (taskTitles.has(id) ? [{ _id: id, title: taskTitles.get(id)! }] : [])),
               startedAt: live.startedAt,
             }
           : null,

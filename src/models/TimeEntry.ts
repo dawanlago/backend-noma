@@ -12,7 +12,10 @@ export interface ITimeEntry extends Document {
   userId: Types.ObjectId;
   userName: string;
   projectId?: Types.ObjectId;
+  /** Primeira demanda mencionada (compatibilidade: = taskIds[0]). */
   taskId?: Types.ObjectId;
+  /** Demandas em que se trabalhou neste registro (o tempo conta para cada uma). */
+  taskIds: Types.ObjectId[];
   leadId?: Types.ObjectId;
   /** Texto livre (ex.: "Comercial") para tempo sem projeto. */
   label: string;
@@ -35,6 +38,7 @@ const TimeEntrySchema = new Schema<ITimeEntry>(
     userName: { type: String, trim: true, default: "" },
     projectId: { type: Schema.Types.ObjectId, ref: "Project" },
     taskId: { type: Schema.Types.ObjectId, ref: "Task" },
+    taskIds: { type: [{ type: Schema.Types.ObjectId, ref: "Task" }], default: [] },
     leadId: { type: Schema.Types.ObjectId, ref: "Lead" },
     label: { type: String, trim: true, default: "", maxlength: 80 },
     description: { type: String, trim: true, default: "", maxlength: 500 },
@@ -54,6 +58,7 @@ TimeEntrySchema.index({ orgId: 1, startedAt: -1 });
 TimeEntrySchema.index({ orgId: 1, userId: 1, startedAt: -1 });
 TimeEntrySchema.index({ orgId: 1, projectId: 1, startedAt: -1 });
 TimeEntrySchema.index({ orgId: 1, taskId: 1, startedAt: -1 });
+TimeEntrySchema.index({ orgId: 1, taskIds: 1, startedAt: -1 });
 
 const TimeEntry: Model<ITimeEntry> = models.TimeEntry || model<ITimeEntry>("TimeEntry", TimeEntrySchema);
 

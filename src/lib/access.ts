@@ -1,6 +1,7 @@
 import { isValidObjectId } from "mongoose";
 import Organization, { type IOrganization } from "../models/Organization";
 import Role from "../models/Role";
+import { maskLevelsByOrg, orgEnabledModules, sanitizeOrgKind, type OrgKind } from "./orgModules";
 import { acrossOrgs } from "./tenant";
 import type { IMembership, IUser } from "../models/User";
 import { ACCESS_LEVELS, DEFAULT_PERMISSIONS, MODULES, type AccessLevel, type ModuleKey, type UserRole } from "../types";
@@ -97,7 +98,7 @@ export interface ResolvedAccess {
   roleName: string;
   levels: AccessLevels;
   /** Empresas que o usuário pode abrir (para o seletor). */
-  orgs: { _id: string; name: string; logo: string; color: string; role: UserRole; roleName: string }[];
+  orgs: { _id: string; name: string; logo: string; color: string; role: UserRole; roleName: string; kind: OrgKind; modules: ModuleKey[] }[];
 }
 
 /**
@@ -121,7 +122,8 @@ export async function resolveAccess(user: IUser, requestedOrgId?: unknown): Prom
     role: membership.role,
     roleId: custom ? String(custom._id) : null,
     roleName: roleNameOf(membership, roles),
-    levels: accessLevels(membership, custom),
+    // Módulos desligados na conta (pessoa física) ficam sem acesso para todos, inclusive admins.
+    levels: maskLevelsByOrg(accessLevels(membership, custom), org),
     orgs: available.map((item) => ({
       _id: String(item._id),
       name: item.name,
@@ -129,6 +131,8 @@ export async function resolveAccess(user: IUser, requestedOrgId?: unknown): Prom
       color: item.color,
       role: membershipOf(item)!.role,
       roleName: roleNameOf(membershipOf(item)!, roles),
+      kind: sanitizeOrgKind(item.kind),
+      modules: orgEnabledModules(item),
     })),
   };
 }

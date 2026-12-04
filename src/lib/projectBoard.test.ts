@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_BOARD_STAGES,
   buildTemplateTasks,
+  projectToTemplatePhases,
   recurrenceToProject,
   resolveStageId,
   sanitizeStages,
@@ -70,9 +71,9 @@ describe("modelos de cartão: instanciação", () => {
     const projectPhases = [{ _id: new Types.ObjectId() }, { _id: new Types.ObjectId() }];
     const tasks = buildTemplateTasks(phases, projectPhases, "2026-01-30");
     expect(tasks).toEqual([
-      { title: "Roteiro", type: "", phaseId: String(projectPhases[0]._id), dueDate: "2026-02-01" },
-      { title: "Reels 1", type: "Reels", phaseId: String(projectPhases[1]._id), dueDate: "" },
-      { title: "Reels 2", type: "", phaseId: String(projectPhases[1]._id), dueDate: "2026-03-01" },
+      { title: "Roteiro", type: "", phaseId: String(projectPhases[0]._id), dueDate: "2026-02-01", notes: "", steps: [] },
+      { title: "Reels 1", type: "Reels", phaseId: String(projectPhases[1]._id), dueDate: "", notes: "", steps: [] },
+      { title: "Reels 2", type: "", phaseId: String(projectPhases[1]._id), dueDate: "2026-03-01", notes: "", steps: [] },
     ]);
   });
 
@@ -83,7 +84,41 @@ describe("modelos de cartão: instanciação", () => {
 
   it("sanitiza etapas: nomes vazios, pesos e offsets fora da faixa", () => {
     const phases = sanitizeTemplatePhases([{ name: "", weight: 1 }, { name: "B", weight: 5000, demands: [{ title: "t", offsetDays: -4 }] }, "lixo"]);
-    expect(phases).toEqual([{ name: "B", weight: 1000, demands: [{ title: "t", type: "", offsetDays: 0 }] }]);
+    expect(phases).toEqual([{ name: "B", weight: 1000, demands: [{ title: "t", type: "", offsetDays: 0, notes: "", steps: [] }] }]);
+  });
+
+  it("demanda do modelo leva descrição e etapas (sem 'feito') para a demanda criada", () => {
+    const phases = sanitizeTemplatePhases([
+      { name: "A", weight: 1, demands: [{ title: "Reels", notes: " Gancho ", steps: ["Roteiro", { text: "Gravação", done: true }, "", 3] }] },
+    ]);
+    expect(phases[0].demands[0]).toEqual({ title: "Reels", type: "", offsetDays: null, notes: "Gancho", steps: ["Roteiro", "Gravação"] });
+    expect(buildTemplateTasks(phases, [{ _id: "p" }], "")[0].steps).toEqual([
+      { text: "Roteiro", done: false },
+      { text: "Gravação", done: false },
+    ]);
+  });
+
+  it("cartão existente vira modelo: etapas, demandas, prazo relativo ao início e demandas sem etapa no fim", () => {
+    const p1 = new Types.ObjectId();
+    const p2 = new Types.ObjectId();
+    const phases = projectToTemplatePhases(
+      [
+        { _id: p1, name: "Edição", weight: 50 },
+        { _id: p2, name: "Aprovação", weight: 1 },
+      ],
+      [
+        { title: "Reels 1", type: "Reels", notes: "Gancho", dueDate: "2026-12-10", phaseId: p1, steps: [{ text: "Roteiro" }, { text: "Gravação" }] },
+        { title: "Antes do início", dueDate: "2026-11-01", phaseId: p2 },
+        { title: "Solta", phaseId: new Types.ObjectId() },
+      ],
+      "2026-12-01",
+    );
+    expect(phases).toEqual([
+      { name: "Edição", weight: 50, demands: [{ title: "Reels 1", type: "Reels", offsetDays: 9, notes: "Gancho", steps: ["Roteiro", "Gravação"] }] },
+      { name: "Aprovação", weight: 1, demands: [{ title: "Antes do início", type: "", offsetDays: null, notes: "", steps: [] }] },
+      { name: "Demandas", weight: 1, demands: [{ title: "Solta", type: "", offsetDays: null, notes: "", steps: [] }] },
+    ]);
+    expect(projectToTemplatePhases([{ _id: p1, name: "Só", weight: 1 }], [], "")).toEqual([{ name: "Só", weight: 1, demands: [] }]);
   });
 
   it("resumo automático", () => {
