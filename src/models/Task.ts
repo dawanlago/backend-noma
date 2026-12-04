@@ -3,13 +3,26 @@ import { tenantPlugin } from "../lib/tenant";
 
 export type TaskStatus = "todo" | "doing" | "done";
 
+/** Comentário de uma atividade/demanda (quem e quando ficam gravados). */
+export interface ITaskComment {
+  _id: Types.ObjectId;
+  userId: Types.ObjectId;
+  userName: string;
+  text: string;
+  at: Date;
+}
+
 /**
  * Atividade/compromisso: aparece no checklist e, com data, na Agenda.
  * Pode estar ligado a uma negociação.
  */
 export interface ITask extends Document {
   _id: Types.ObjectId;
+  /** Responsável principal (acesso, Google Agenda e lembretes). */
   ownerId: Types.ObjectId;
+  /** Membros mencionados na atividade: também a enxergam nas próprias listas. */
+  assigneeIds: Types.ObjectId[];
+  comments: Types.DocumentArray<ITaskComment & Types.Subdocument>;
   title: string;
   /** Tipo (lista de opções `taskType`: reunião, ligação, e-mail, follow-up ou personalizado). */
   type: string;
@@ -37,9 +50,18 @@ export interface ITask extends Document {
   updatedAt: Date;
 }
 
+const CommentSchema = new Schema<ITaskComment>({
+  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+  userName: { type: String, trim: true, default: "" },
+  text: { type: String, required: true, trim: true, maxlength: 5000 },
+  at: { type: Date, default: () => new Date() },
+});
+
 const TaskSchema = new Schema<ITask>(
   {
     ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    assigneeIds: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
+    comments: { type: [CommentSchema], default: [] },
     title: { type: String, required: true, trim: true },
     type: { type: String, trim: true, default: "" },
     dueDate: { type: String, trim: true, default: "", match: /^(\d{4}-\d{2}-\d{2})?$/ },
@@ -67,6 +89,7 @@ TaskSchema.pre("save", function syncStatus() {
 
 TaskSchema.index({ ownerId: 1, done: 1, dueDate: 1 });
 TaskSchema.index({ leadId: 1 });
+TaskSchema.index({ assigneeIds: 1, done: 1 });
 TaskSchema.index({ projectId: 1, phaseId: 1 });
 
 TaskSchema.plugin(tenantPlugin);

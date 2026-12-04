@@ -41,11 +41,12 @@ export interface INote extends Document {
   order: number;
   /** Usuários com acesso à anotação e a permissão de cada um. */
   shares: INoteShare[];
-  /** Demandas extraídas pelo Claude (as já cadastradas ficam marcadas com a atividade). */
+  /** Demandas extraídas da anotação (as já cadastradas ficam marcadas com a atividade). */
   demands: INoteDemand[];
   demandsExtractedAt?: Date;
   /** Revisão do texto quando as demandas foram extraídas (para avisar que o texto mudou). */
   demandsRev?: number;
+  demandsMode?: "local" | "ai";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -88,6 +89,8 @@ const NoteSchema = new Schema<INote>(
     },
     demandsExtractedAt: { type: Date },
     demandsRev: { type: Number },
+    /** Como a última lista foi lida: "local" (regras, sem custo) ou "ai" (Claude). */
+    demandsMode: { type: String, enum: ["local", "ai"] },
   },
   { timestamps: true },
 );

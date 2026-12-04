@@ -1,7 +1,9 @@
 import type { Request, Response, NextFunction } from "express";
-import { Types } from "mongoose";
-import { accessLevels, sanitizeAccess } from "../lib/access";
-import User, { type IUser } from "../models/User";
+import { Types, isValidObjectId } from "mongoose";
+import { accessLevels, accessOverrides, customRolesOf, roleAccess, roleNameOf, sanitizeAccess, type CustomRoleInfo } from "../lib/access";
+import { acrossOrgs } from "../lib/tenant";
+import Role from "../models/Role";
+import User, { type IMembership, type IUser } from "../models/User";
 import { MODULES, type UserRole } from "../types";
 
 const ROLES: UserRole[] = ["admin", "manager", "seller"];
@@ -15,23 +17,34 @@ function managedOrgIds(req: Request): string[] {
  * Usuário para a tela de usuários: papel/níveis na empresa ativa (compatível com o resto do sistema)
  * e `memberships` com o acesso em cada empresa que o administrador gerencia.
  */
-function inOrg(user: IUser, orgId: string, managed: string[] = []) {
-  const membershipOf = (id: string) =>
-    user.isSuperAdmin ? { role: "admin" as UserRole, access: {} } : user.memberships.find((item) => String(item.orgId) === id);
-  const active = membershipOf(orgId) || { role: "seller" as UserRole, access: {} };
-  const access = accessLevels(active);
+function inOrg(user: IUser, orgId: string, managed: string[] = [], roles: Map<string, CustomRoleInfo> = new Map()) {
+  type Item = Pick<IMembership, "role" | "roleId" | "access">;
+  const membershipOf = (id: string): Item | undefined =>
+    user.isSuperAdmin ? { role: "admin", roleId: null, access: {} } : user.memberships.find((item) => String(item.orgId) === id);
+  const describe = (membership: Item) => {
+    const custom = membership.roleId ? roles.get(String(membership.roleId)) : undefined;
+    return {
+      role: membership.role,
+      roleId: custom ? String(custom._id) : null,
+      roleName: roleNameOf(membership, roles),
+      access: accessLevels(membership, custom),
+    };
+  };
+  const active = describe(membershipOf(orgId) || { role: "seller", roleId: null, access: {} });
   const json = user.toJSON() as unknown as Record<string, unknown>;
   return {
     ...json,
-    role: active.role,
-    access,
-    permissions: MODULES.filter((key) => access[key] !== "none"),
+    ...active,
+    permissions: MODULES.filter((key) => active.access[key] !== "none"),
     memberships: managed
       .map((id) => ({ id, membership: membershipOf(id) }))
       .filter((item) => item.membership)
-      .map((item) => ({ orgId: item.id, role: item.membership!.role, access: accessLevels(item.membership!) })),
+      .map((item) => ({ orgId: item.id, ...describe(item.membership!) })),
   };
 }
+
+/** Funções personalizadas usadas pelos usuários (para mostrar o nome e calcular o acesso). */
+const rolesOfUsers = (users: IUser[]) => customRolesOf(users.flatMap((user) => user.memberships || []));
 
 const orgOf = (req: Request) => String(req.access!.org._id);
 
@@ -48,7 +61,8 @@ export async function listUsers(req: Request, res: Response, next: NextFunction)
     const managed = req.query.scope === "managed" && req.user!.role === "admin" ? managedOrgIds(req) : [];
     const filter = managed.length ? managedFilter(managed) : { $or: [{ "memberships.orgId": orgId }, { isSuperAdmin: true }] };
     const users = await User.find(filter).sort({ createdAt: -1 });
-    res.json({ data: users.map((user) => inOrg(user, orgId, managed)) });
+    const roles = await rolesOfUsers(users);
+    res.json({ data: users.map((user) => inOrg(user, orgId, managed, roles)) });
   } catch (error) {
     next(error);
   }
@@ -62,7 +76,7 @@ export async function getUser(req: Request, res: Response, next: NextFunction) {
       res.status(404).json({ error: "Usuário não encontrado." });
       return;
     }
-    res.json({ data: inOrg(user, orgId) });
+    res.json({ data: inOrg(user, orgId, [], await rolesOfUsers([user])) });
   } catch (error) {
     next(error);
   }
@@ -77,33 +91,61 @@ function profileFrom(body: Record<string, unknown>) {
   return payload;
 }
 
-/** Papel e níveis de acesso enviados pelo formulário (aceita também a lista antiga de módulos). */
-function membershipFrom(body: Record<string, unknown>, current?: { role: UserRole; access: Record<string, unknown> }) {
-  const role = ROLES.includes(body.role as UserRole) ? (body.role as UserRole) : current?.role || "seller";
+type Current = Pick<IMembership, "role" | "roleId" | "access">;
+
+/** Funções personalizadas das empresas que o administrador gerencia. */
+async function managedRoles(managed: string[]): Promise<(CustomRoleInfo & { orgId: string })[]> {
+  const roles = await acrossOrgs(() => Role.find({ orgId: { $in: managed } }).lean().exec());
+  return roles.map((role) => ({ _id: role._id, orgId: String(role.orgId), name: role.name, base: role.base, access: role.access }));
+}
+
+/**
+ * Função e níveis de acesso enviados pelo formulário (aceita também a lista antiga de módulos).
+ * `roleId` = função personalizada da empresa (a base dela define o papel); sem ela vale `role`.
+ * Com função personalizada, o vínculo guarda só o que difere do padrão da função.
+ */
+export function membershipFrom(
+  body: Record<string, unknown>,
+  orgId: string,
+  roles: (CustomRoleInfo & { orgId?: string })[],
+  current?: Current,
+) {
+  const sameRoleAsBefore = body.role === undefined || body.role === current?.role;
+  const roleIdInput = "roleId" in body ? body.roleId : sameRoleAsBefore ? current?.roleId : null;
+  const custom = roleIdInput && isValidObjectId(String(roleIdInput))
+    ? roles.find((item) => String(item._id) === String(roleIdInput) && (!item.orgId || item.orgId === orgId))
+    : undefined;
+  const role: UserRole = custom ? custom.base : ROLES.includes(body.role as UserRole) ? (body.role as UserRole) : current?.role || "seller";
+  const roleId = custom ? new Types.ObjectId(String(custom._id)) : null;
+  const defaults = roleAccess(role, custom);
   let input: unknown = body.access;
   if (input === undefined && Array.isArray(body.permissions)) {
     input = Object.fromEntries(MODULES.map((key) => [key, (body.permissions as unknown[]).includes(key) ? "own" : "none"]));
   }
-  // Sem níveis enviados: mantém os atuais se o papel não mudou; senão, o padrão do papel novo.
-  if (input === undefined && current && current.role === role) input = current.access;
-  return { role, access: sanitizeAccess(input, role) };
+  // Sem níveis enviados: mantém os atuais se a função não mudou; senão, o padrão da função nova.
+  const sameRole = current && current.role === role && String(current.roleId || "") === String(roleId || "");
+  if (input === undefined && sameRole) input = current.access;
+  const full = sanitizeAccess(input, role, defaults);
+  const access = custom && role !== "admin" ? accessOverrides(full, defaults) : full;
+  return { role, roleId, access };
 }
 
 /**
  * Vínculos pedidos pelo formulário, só das empresas que o administrador gerencia.
- * `memberships: [{ orgId, role, access }]` = acesso por empresa (as que não vierem ficam sem acesso).
+ * `memberships: [{ orgId, role, roleId, access }]` = acesso por empresa (as que não vierem ficam sem acesso).
  * Sem `memberships` (formato antigo): `fallback` decide — todas as gerenciadas ao criar, só a ativa ao editar.
  */
-function membershipsFrom(req: Request, fallback: string[], current: IUser["memberships"] = []) {
+async function membershipsFrom(req: Request, fallback: string[], current: IUser["memberships"] = []) {
   const managed = managedOrgIds(req);
+  const roles = await managedRoles(managed);
   const body = req.body as Record<string, unknown>;
   const currentOf = (id: string) => current.find((item) => String(item.orgId) === id);
   if (Array.isArray(body.memberships)) {
     return (body.memberships as Record<string, unknown>[])
       .filter((item) => managed.includes(String(item?.orgId)))
-      .map((item) => ({ orgId: new Types.ObjectId(String(item.orgId)), ...membershipFrom(item, currentOf(String(item.orgId))) }));
+      .map((item) => ({ orgId: new Types.ObjectId(String(item.orgId)), ...membershipFrom(item, String(item.orgId), roles, currentOf(String(item.orgId))) }));
   }
-  return fallback.map((id) => ({ orgId: new Types.ObjectId(id), ...membershipFrom(body, currentOf(id)) }));
+  return fallback.map((id) => ({ orgId: new Types.ObjectId(id), ...membershipFrom(body, id, roles, currentOf(id)) }));
 }
 
 /** Troca os vínculos das empresas gerenciadas pelos novos; os de outras empresas não mudam. */
@@ -121,7 +163,7 @@ export async function createUser(req: Request, res: Response, next: NextFunction
     const orgId = orgOf(req);
     const managed = managedOrgIds(req);
     const email = String(req.body?.email || "").trim().toLowerCase();
-    const memberships = membershipsFrom(req, managed);
+    const memberships = await membershipsFrom(req, managed);
     if (!memberships.length) {
       res.status(400).json({ error: "Escolha pelo menos uma empresa para este usuário." });
       return;
@@ -134,11 +176,11 @@ export async function createUser(req: Request, res: Response, next: NextFunction
       }
       existing.memberships.push(...memberships);
       await existing.save();
-      res.status(201).json({ data: inOrg(existing, orgId, managed) });
+      res.status(201).json({ data: inOrg(existing, orgId, managed, await rolesOfUsers([existing])) });
       return;
     }
     const user = await User.create({ ...profileFrom(req.body), role: memberships[0].role, memberships });
-    res.status(201).json({ data: inOrg(user, orgId, managed) });
+    res.status(201).json({ data: inOrg(user, orgId, managed, await rolesOfUsers([user])) });
   } catch (error) {
     next(error);
   }
@@ -159,7 +201,7 @@ export async function updateUser(req: Request, res: Response, next: NextFunction
     Object.assign(user, profile);
     // O administrador geral é admin em todas as empresas: os vínculos dele não mudam aqui.
     if (!user.isSuperAdmin && changesAccess) {
-      const next = membershipsFrom(req, [orgId], user.memberships);
+      const next = await membershipsFrom(req, [orgId], user.memberships);
       if (isSelf && next.find((item) => String(item.orgId) === orgId)?.role !== "admin") {
         res.status(400).json({ error: "Você não pode remover o seu próprio acesso de administrador." });
         return;
@@ -176,7 +218,7 @@ export async function updateUser(req: Request, res: Response, next: NextFunction
       return;
     }
     await user.save();
-    res.json({ data: inOrg(user, orgId, managed) });
+    res.json({ data: inOrg(user, orgId, managed, await rolesOfUsers([user])) });
   } catch (error) {
     next(error);
   }

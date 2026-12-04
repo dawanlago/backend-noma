@@ -1,5 +1,7 @@
 import { isValidObjectId } from "mongoose";
 import Organization, { type IOrganization } from "../models/Organization";
+import Role from "../models/Role";
+import { acrossOrgs } from "./tenant";
 import type { IMembership, IUser } from "../models/User";
 import { ACCESS_LEVELS, DEFAULT_PERMISSIONS, MODULES, type AccessLevel, type ModuleKey, type UserRole } from "../types";
 
@@ -13,34 +15,89 @@ export function defaultAccess(role: UserRole): AccessLevels {
   ) as AccessLevels;
 }
 
-/** Níveis efetivos de um vínculo: o admin tem tudo; módulo sem nível salvo usa o padrão do papel. */
-export function accessLevels(membership: Pick<IMembership, "role" | "access">): AccessLevels {
-  const base = defaultAccess(membership.role);
-  if (membership.role === "admin") return base;
-  const saved = membership.access || {};
-  for (const key of MODULES) {
-    const level = saved[key];
-    if (ACCESS_LEVELS.includes(level as AccessLevel)) base[key] = level as AccessLevel;
-  }
-  return base;
+/** Nomes das funções do sistema (não podem ser apagadas). */
+export const BUILTIN_ROLE_NAMES: Record<UserRole, string> = {
+  admin: "Administrador",
+  manager: "Gestor",
+  seller: "Vendedor",
+};
+
+/** O que importa de uma função personalizada para calcular o acesso. */
+export interface CustomRoleInfo {
+  _id: unknown;
+  name: string;
+  base: UserRole;
+  access?: Record<string, unknown>;
 }
 
-/** Mantém só módulos e níveis válidos. */
-export function sanitizeAccess(value: unknown, role: UserRole): AccessLevels {
-  const input = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-  const base = defaultAccess(role);
+/** Copia sobre `target` só os níveis válidos de `source`. */
+function overlay(target: AccessLevels, source: Record<string, unknown> | undefined | null) {
   for (const key of MODULES) {
-    if (ACCESS_LEVELS.includes(input[key] as AccessLevel)) base[key] = input[key] as AccessLevel;
+    const level = source?.[key];
+    if (ACCESS_LEVELS.includes(level as AccessLevel)) target[key] = level as AccessLevel;
   }
-  return base;
+  return target;
+}
+
+/**
+ * Acesso padrão de uma função: o do papel do sistema e, por cima, o da função personalizada.
+ * Base admin = tudo, sempre.
+ */
+export function roleAccess(base: UserRole, custom?: Pick<CustomRoleInfo, "access"> | null): AccessLevels {
+  const levels = defaultAccess(base);
+  if (base === "admin" || !custom) return levels;
+  return overlay(levels, custom.access);
+}
+
+/**
+ * Níveis efetivos de um vínculo: o admin tem tudo; senão, os níveis salvos no vínculo
+ * (ajustes por pessoa) por cima do padrão da função personalizada, por cima do padrão do papel.
+ * Vínculos antigos (sem função personalizada) continuam iguais: papel + níveis salvos.
+ */
+export function accessLevels(
+  membership: Pick<IMembership, "role" | "access">,
+  customRole?: Pick<CustomRoleInfo, "access"> | null,
+): AccessLevels {
+  const base = roleAccess(membership.role, customRole);
+  if (membership.role === "admin") return base;
+  return overlay(base, membership.access);
+}
+
+/** Só os módulos em que `levels` difere do padrão da função (é o que fica salvo no vínculo). */
+export function accessOverrides(levels: AccessLevels, defaults: AccessLevels): Partial<AccessLevels> {
+  return Object.fromEntries(MODULES.filter((key) => levels[key] !== defaults[key]).map((key) => [key, levels[key]]));
+}
+
+/** Funções personalizadas usadas nos vínculos, por id (de qualquer empresa). */
+export async function customRolesOf(memberships: Pick<IMembership, "roleId">[]): Promise<Map<string, CustomRoleInfo>> {
+  const ids = [...new Set(memberships.map((item) => (item.roleId ? String(item.roleId) : "")).filter(Boolean))];
+  if (!ids.length) return new Map();
+  const roles = await acrossOrgs(() => Role.find({ _id: { $in: ids } }).lean().exec());
+  return new Map(roles.map((role) => [String(role._id), { _id: role._id, name: role.name, base: role.base, access: role.access }]));
+}
+
+/** Nome da função do vínculo: a personalizada, se houver; senão a do sistema. */
+export function roleNameOf(membership: Pick<IMembership, "role" | "roleId">, roles: Map<string, CustomRoleInfo>): string {
+  const custom = membership.roleId ? roles.get(String(membership.roleId)) : undefined;
+  return custom?.name || BUILTIN_ROLE_NAMES[membership.role] || BUILTIN_ROLE_NAMES.seller;
+}
+
+/** Mantém só módulos e níveis válidos (os que faltarem vêm do padrão do papel ou de `defaults`). */
+export function sanitizeAccess(value: unknown, role: UserRole, defaults?: AccessLevels): AccessLevels {
+  const input = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  return overlay(defaults ? { ...defaults } : defaultAccess(role), input);
 }
 
 export interface ResolvedAccess {
   org: IOrganization;
   role: UserRole;
+  /** Função personalizada na empresa ativa (null = função do sistema). */
+  roleId: string | null;
+  /** Nome da função na empresa ativa ("Financeiro", "Vendedor"...). */
+  roleName: string;
   levels: AccessLevels;
   /** Empresas que o usuário pode abrir (para o seletor). */
-  orgs: { _id: string; name: string; logo: string; color: string; role: UserRole }[];
+  orgs: { _id: string; name: string; logo: string; color: string; role: UserRole; roleName: string }[];
 }
 
 /**
@@ -50,23 +107,28 @@ export interface ResolvedAccess {
 export async function resolveAccess(user: IUser, requestedOrgId?: unknown): Promise<ResolvedAccess | null> {
   const all = await Organization.find({ isActive: true }).sort({ order: 1, createdAt: 1 });
   const memberships = user.memberships || [];
-  const membershipOf = (org: IOrganization): Pick<IMembership, "role" | "access"> | undefined =>
-    user.isSuperAdmin ? { role: "admin", access: {} } : memberships.find((item) => String(item.orgId) === String(org._id));
+  const membershipOf = (org: IOrganization): Pick<IMembership, "role" | "roleId" | "access"> | undefined =>
+    user.isSuperAdmin ? { role: "admin", roleId: null, access: {} } : memberships.find((item) => String(item.orgId) === String(org._id));
   const available = all.filter((org) => membershipOf(org));
   if (!available.length) return null;
   const requested = typeof requestedOrgId === "string" && isValidObjectId(requestedOrgId) ? requestedOrgId : "";
   const org = available.find((item) => String(item._id) === requested) || available[0];
   const membership = membershipOf(org)!;
+  const roles = await customRolesOf(user.isSuperAdmin ? [] : memberships);
+  const custom = membership.roleId ? roles.get(String(membership.roleId)) : undefined;
   return {
     org,
     role: membership.role,
-    levels: accessLevels(membership),
+    roleId: custom ? String(custom._id) : null,
+    roleName: roleNameOf(membership, roles),
+    levels: accessLevels(membership, custom),
     orgs: available.map((item) => ({
       _id: String(item._id),
       name: item.name,
       logo: item.logo,
       color: item.color,
       role: membershipOf(item)!.role,
+      roleName: roleNameOf(membershipOf(item)!, roles),
     })),
   };
 }
@@ -78,6 +140,8 @@ export function sessionUser(user: IUser, access: ResolvedAccess) {
   return {
     ...json,
     role: access.role,
+    roleId: access.roleId,
+    roleName: access.roleName,
     permissions: MODULES.filter((key) => access.levels[key] !== "none"),
     access: access.levels,
     orgId: String(access.org._id),

@@ -38,6 +38,8 @@ export interface IFinanceEntry extends Document {
   leadId?: Types.ObjectId;
   contactId?: Types.ObjectId;
   companyId?: Types.ObjectId;
+  /** Lote da importação de planilha que criou o lançamento (permite desfazer a importação). */
+  importBatchId?: Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -77,6 +79,7 @@ const FinanceEntrySchema = new Schema<IFinanceEntry>(
     leadId: { type: Schema.Types.ObjectId, ref: "Lead" },
     contactId: { type: Schema.Types.ObjectId, ref: "Contact" },
     companyId: { type: Schema.Types.ObjectId, ref: "Company" },
+    importBatchId: { type: Schema.Types.ObjectId },
   },
   { timestamps: true },
 );
@@ -85,6 +88,7 @@ FinanceEntrySchema.index({ ownerId: 1, date: 1 });
 FinanceEntrySchema.index({ recurringId: 1, date: 1 });
 FinanceEntrySchema.index({ leadId: 1, date: 1 });
 FinanceEntrySchema.index({ installmentGroupId: 1, date: 1 });
+FinanceEntrySchema.index({ importBatchId: 1 }, { sparse: true });
 
 FinanceEntrySchema.plugin(tenantPlugin);
 

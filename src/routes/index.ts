@@ -14,6 +14,7 @@ import {
 import { getDashboard } from "../controllers/dashboard.controller";
 import { createProduct, updateProduct } from "../controllers/product.controller";
 import { createUser, deleteUser, getUser, listUsers, updateUser } from "../controllers/user.controller";
+import { createRole, deleteRole, listRoles, updateRole } from "../controllers/role.controller";
 import {
   createEntry,
   deleteEntry,
@@ -22,6 +23,9 @@ import {
   listEntries,
   setGoal,
   updateEntry,
+  importEntries,
+  listImports,
+  undoImport,
 } from "../controllers/finance.controller";
 import {
   createToolDocument,
@@ -52,7 +56,7 @@ import {
   updateComment,
   updateLead,
 } from "../controllers/lead.controller";
-import { createTask, deleteTask, listTasks, updateTask } from "../controllers/task.controller";
+import { addTaskComment, createTask, deleteTask, deleteTaskComment, getTask, listTasks, updateTask } from "../controllers/task.controller";
 import {
   createGroup,
   createNote,
@@ -66,7 +70,7 @@ import {
   updateGroup,
   updateNote,
 } from "../controllers/note.controller";
-import { dismissNoteDemand, extractNoteDemands, registerNoteDemand } from "../controllers/noteDemand.controller";
+import { dismissNoteDemand, extractNoteDemands, noteDemandsAiAvailable, registerNoteDemand } from "../controllers/noteDemand.controller";
 import {
   createForm,
   deleteForm,
@@ -85,6 +89,7 @@ import {
   savePublicProgress,
   updateForm,
 } from "../controllers/form.controller";
+import { listContactFormResponses, listLeadFormResponses } from "../controllers/formHistory.controller";
 import { deleteFile, listFiles, registerFile, updateFile } from "../controllers/file.controller";
 import { signUpload } from "../controllers/upload.controller";
 import {
@@ -250,6 +255,10 @@ router.post("/users", requireAdmin, createUser);
 router.get("/users/:id", getUser);
 router.patch("/users/:id", requireAdmin, updateUser);
 router.delete("/users/:id", requireAdmin, deleteUser);
+router.get("/roles", requireAdmin, listRoles);
+router.post("/roles", requireAdmin, createRole);
+router.patch("/roles/:id", requireAdmin, updateRole);
+router.delete("/roles/:id", requireAdmin, deleteRole);
 
 router.get("/companies", listCompanies);
 router.post("/companies", baseWrite, createCompany);
@@ -264,6 +273,7 @@ router.get("/contacts/by-phone", findContactsByPhone);
 router.get("/contacts/duplicates", listDuplicateContacts);
 router.get("/contacts/:id", getContact);
 router.get("/contacts/:id/profile", getContactProfile);
+router.get("/contacts/:id/form-responses", requireModule("crm", "base", "formularios", "briefing"), listContactFormResponses);
 router.patch("/contacts/:id", baseWrite, updateContact);
 // Mesclar exclui o contato de origem: mesma permissão de excluir.
 router.post("/contacts/:id/merge", requireModule("base"), mergeContacts);
@@ -299,6 +309,7 @@ router.patch("/leads/:id", crmAccess, updateLead);
 router.delete("/leads/:id", crmAccess, deleteLead);
 router.post("/leads/:id/status", crmAccess, setLeadStatus);
 router.post("/leads/:id/comments", crmAccess, addComment);
+router.get("/leads/:id/form-responses", requireModule("crm", "financeiro", "base"), listLeadFormResponses);
 router.get("/leads/:id/form-invites", crmAccess, listLeadInvites);
 router.post("/leads/:id/form-invites", crmAccess, createLeadInvite);
 router.patch("/leads/:id/comments/:commentId", requireAdmin, updateComment);
@@ -321,6 +332,9 @@ router.post("/scheduling/bookings/:id/cancel", agendaAccess, cancelBooking);
 
 router.get("/tasks", listTasks);
 router.post("/tasks", createTask);
+router.get("/tasks/:id", getTask);
+router.post("/tasks/:id/comments", addTaskComment);
+router.delete("/tasks/:id/comments/:commentId", deleteTaskComment);
 router.patch("/tasks/:id", updateTask);
 router.delete("/tasks/:id", deleteTask);
 
@@ -332,6 +346,7 @@ router.delete("/notes/:id", notesAccess, deleteNote);
 router.put("/notes/:id/group", notesAccess, moveNote);
 router.post("/notes/:id/share", notesAccess, shareNote);
 router.delete("/notes/:id/share/:userId", notesAccess, unshareNote);
+router.get("/notes/demands/ai-available", notesAccess, noteDemandsAiAvailable);
 router.post("/notes/:id/demands/extract", notesAccess, extractNoteDemands);
 router.post("/notes/:id/demands/:demandId/register", notesAccess, registerNoteDemand);
 router.delete("/notes/:id/demands/:demandId", notesAccess, dismissNoteDemand);
@@ -363,6 +378,9 @@ const financeAccess = requireModule("financeiro");
 router.get("/finance/entries", financeAccess, listEntries);
 router.post("/finance/entries", financeAccess, createEntry);
 router.post("/finance/installments", financeAccess, createInstallments);
+router.post("/finance/import", financeAccess, importEntries);
+router.get("/finance/imports", financeAccess, listImports);
+router.delete("/finance/import/:batchId", financeAccess, undoImport);
 router.patch("/finance/entries/:id", financeAccess, updateEntry);
 router.delete("/finance/entries/:id", financeAccess, deleteEntry);
 router.get("/finance/summary", financeAccess, getYearSummary);

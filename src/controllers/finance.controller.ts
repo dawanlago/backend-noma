@@ -10,6 +10,20 @@ import { ownerScope, recordScope, stripOwner, withOwnerNames } from "../lib/owne
 import { computeLateCharge, entryTotal, normalizeRules, todayBR, type LateChargeRules } from "../lib/lateCharge";
 import { getSettings } from "../lib/seedDefaults";
 import { splitInstallments } from "../lib/installments";
+import OptionItem from "../models/OptionItem";
+import {
+  IMPORT_FIELDS,
+  IMPORT_MAX_ENTRIES,
+  IMPORT_MAX_ROWS,
+  NO_CATEGORY,
+  duplicateKey,
+  fold,
+  matchOption,
+  normalizeImportRow,
+  type ImportRowError,
+  type NormalizedImportRow,
+  type RawImportRow,
+} from "../lib/financeImport";
 
 const MONTH_RE = /^\d{4}-\d{2}$/;
 
@@ -175,6 +189,7 @@ export async function createEntry(req: Request, res: Response, next: NextFunctio
     cleanInterest(body as Record<string, unknown>);
     delete body.installment;
     delete body.installmentGroupId;
+    delete body.importBatchId;
     const links = linkUpdates(body as Record<string, unknown>);
     const count = Math.floor(Number(installments) || 1);
     if (count > 1) {
@@ -217,7 +232,21 @@ export async function createEntry(req: Request, res: Response, next: NextFunctio
  * A primeira parcela fica com a situação escolhida; as próximas ficam em aberto.
  */
 async function createInstalledEntries(req: Request, body: Partial<IFinanceEntry>, links: Record<string, unknown>, count: number) {
-  const rules = await lateRules();
+  const docs = await buildInstalledEntries(req.user!._id, body, links, count, await lateRules());
+  if (!docs.length) await new FinanceEntry({ ...body, ownerId: req.user!._id }).validate();
+  await Promise.all(docs.map((doc) => doc.validate()));
+  const saved = await FinanceEntry.insertMany(docs);
+  return saved.map((doc) => doc.toJSON());
+}
+
+/** Monta (sem salvar) as parcelas de um lançamento parcelado; usado no lançamento manual e na importação. */
+async function buildInstalledEntries(
+  ownerId: Types.ObjectId,
+  body: Partial<IFinanceEntry>,
+  links: Record<string, unknown>,
+  count: number,
+  rules: LateChargeRules,
+) {
   const groupId = new Types.ObjectId();
   const firstDate = typeof body.date === "string" ? body.date : "";
   const parts = ISO_DATE.test(firstDate) ? splitInstallments(Number(body.value) || 0, Number(body.interest) || 0, count, firstDate) : [];
@@ -226,7 +255,7 @@ async function createInstalledEntries(req: Request, body: Partial<IFinanceEntry>
     const entry = new FinanceEntry({
       ...body,
       ...links,
-      ownerId: req.user!._id,
+      ownerId,
       value: part.value,
       interest: part.interest,
       date: part.date,
@@ -241,10 +270,7 @@ async function createInstalledEntries(req: Request, body: Partial<IFinanceEntry>
     applySettlement(entry, rules);
     docs.push(entry);
   }
-  if (!docs.length) await new FinanceEntry({ ...body, ownerId: req.user!._id }).validate();
-  await Promise.all(docs.map((doc) => doc.validate()));
-  const saved = await FinanceEntry.insertMany(docs);
-  return saved.map((doc) => doc.toJSON());
+  return docs;
 }
 
 export async function updateEntry(req: Request, res: Response, next: NextFunction) {
@@ -258,6 +284,7 @@ export async function updateEntry(req: Request, res: Response, next: NextFunctio
     delete body.recurringId;
     delete body.installment;
     delete body.installmentGroupId;
+    delete body.importBatchId;
     cleanSettlementBody(body as Record<string, unknown>);
     cleanInterest(body as Record<string, unknown>);
     const links = linkUpdates(body as Record<string, unknown>);
@@ -430,6 +457,232 @@ export async function createInstallments(req: Request, res: Response, next: Next
     await Promise.all(docs.map((doc) => doc.validate()));
     const saved = await FinanceEntry.insertMany(docs);
     res.status(201).json({ data: saved.map((doc) => doc.toJSON()) });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/* ---------- Importação de planilha ---------- */
+
+interface ImportResult {
+  line: number;
+  row: NormalizedImportRow;
+  errors: ImportRowError[];
+  /** Já existe (mesma data, descrição e valor) ou repete outra linha da planilha. */
+  duplicate: "" | "existing" | "file";
+  /** Categoria que não está na lista (será criada ou vai para "Sem categoria"). */
+  newCategory: string;
+  /** Avisos que não impedem a importação (ex.: caixa fora da lista). */
+  warnings: string[];
+}
+
+function pickImportFields(raw: unknown): RawImportRow {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const source = raw as Record<string, unknown>;
+  const row: RawImportRow = { line: source.line, force: source.force };
+  for (const field of IMPORT_FIELDS) {
+    const value = source[field];
+    if (typeof value === "string" || typeof value === "number") row[field] = value;
+  }
+  return row;
+}
+
+/** Normaliza, casa com as listas de opções e marca duplicidades. Não grava nada. */
+async function analyzeImport(req: Request, rawRows: unknown[], unknownCategories: "create" | "default", defaultCashbox: string) {
+  const today = todayBR();
+  const options = await OptionItem.find({ list: { $in: ["incomeCategory", "expenseCategory", "financeCashbox", "bankAccount", "paymentMethod"] } })
+    .select("list value label")
+    .lean();
+  const listOf = (list: string) => options.filter((item) => item.list === list);
+  const categories = { income: listOf("incomeCategory"), expense: listOf("expenseCategory") };
+  const cashboxes = listOf("financeCashbox");
+  const banks = listOf("bankAccount");
+  const payments = listOf("paymentMethod");
+
+  const results: ImportResult[] = rawRows.map((raw, index) => {
+    const { row, errors } = normalizeImportRow(pickImportFields(raw), index, today);
+    const result: ImportResult = { line: row.line, row, errors, duplicate: "", newCategory: "", warnings: [] };
+    if (!row.category) row.category = NO_CATEGORY;
+    else {
+      const known = matchOption(categories[row.type], row.category);
+      if (known) row.category = known;
+      else if (fold(row.category) !== fold(NO_CATEGORY)) {
+        result.newCategory = row.category;
+        if (unknownCategories === "default") row.category = NO_CATEGORY;
+      }
+    }
+    if (!row.cashbox) row.cashbox = defaultCashbox;
+    else if (cashboxes.length) {
+      const known = matchOption(cashboxes, row.cashbox);
+      if (known) row.cashbox = known;
+      else result.warnings.push(`Caixa "${row.cashbox}" não está na lista de caixas.`);
+    }
+    if (row.bank) row.bank = matchOption(banks, row.bank) || row.bank;
+    if (row.payment) row.payment = matchOption(payments, row.payment) || row.payment;
+    return result;
+  });
+
+  // Duplicidades: contra o que já existe (no alcance do usuário) e dentro da própria planilha.
+  const dates = [...new Set(results.filter((item) => item.row.date).map((item) => item.row.date))];
+  const existing = dates.length
+    ? await FinanceEntry.find({ ...recordScope(req), date: { $in: dates } }).select("date description value type").lean()
+    : [];
+  const existingKeys = new Set(existing.map((entry) => duplicateKey(entry)));
+  const seen = new Set<string>();
+  for (const result of results) {
+    if (result.errors.length) continue;
+    const key = duplicateKey(result.row);
+    if (existingKeys.has(key)) result.duplicate = "existing";
+    else if (seen.has(key)) result.duplicate = "file";
+    seen.add(key);
+  }
+  return results;
+}
+
+/** Cria na lista as categorias novas (do jeito que vieram na planilha). */
+async function createCategories(results: ImportResult[]) {
+  for (const type of ["income", "expense"] as const) {
+    const list = type === "income" ? "incomeCategory" : "expenseCategory";
+    const labels = new Map<string, string>();
+    results.filter((item) => item.row.type === type && item.newCategory).forEach((item) => {
+      if (!labels.has(fold(item.newCategory))) labels.set(fold(item.newCategory), item.newCategory);
+    });
+    if (!labels.size) continue;
+    const existing = await OptionItem.find({ list }).select("value label order").lean();
+    let order = existing.reduce((max, item) => Math.max(max, item.order), -1);
+    const values = new Set(existing.map((item) => item.value));
+    for (const label of labels.values()) {
+      if (matchOption(existing, label)) continue;
+      let value = label;
+      for (let n = 2; values.has(value); n += 1) value = `${label} ${n}`;
+      values.add(value);
+      order += 1;
+      await OptionItem.create({ list, value, label, order });
+      results.filter((item) => item.row.type === type && fold(item.newCategory) === fold(label)).forEach((item) => {
+        item.row.category = value;
+      });
+    }
+  }
+}
+
+/**
+ * POST /finance/import — `{ rows, dryRun?, unknownCategories?: "create" | "default", cashbox? }`.
+ * Cada linha vira um lançamento (ou as parcelas dele, se vier "parcelas"); todas ficam com o
+ * mesmo `importBatchId` para poder desfazer. `dryRun` devolve só a análise (prévia).
+ * Duplicadas são puladas, a não ser que a linha venha com `force: true`.
+ */
+export async function importEntries(req: Request, res: Response, next: NextFunction) {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawRows = Array.isArray(body.rows) ? body.rows : [];
+    if (!rawRows.length) {
+      res.status(400).json({ error: "Nenhuma linha para importar." });
+      return;
+    }
+    if (rawRows.length > IMPORT_MAX_ROWS) {
+      res.status(400).json({ error: `Importe no máximo ${IMPORT_MAX_ROWS} linhas por vez.` });
+      return;
+    }
+    const unknownCategories = body.unknownCategories === "create" ? "create" : "default";
+    const defaultCashbox = typeof body.cashbox === "string" ? body.cashbox.trim().slice(0, 60) : "";
+    const results = await analyzeImport(req, rawRows, unknownCategories, defaultCashbox);
+    const forced = new Set(rawRows.map((raw, index) => ((raw as RawImportRow)?.force === true ? index : -1)).filter((index) => index >= 0));
+
+    if (body.dryRun === true) {
+      res.json({ data: { results } });
+      return;
+    }
+
+    const selected = results.filter((item, index) => !item.errors.length && (!item.duplicate || forced.has(index)));
+    const total = selected.reduce((sum, item) => sum + item.row.installments, 0);
+    if (total > IMPORT_MAX_ENTRIES) {
+      res.status(400).json({ error: `A importação geraria ${total} lançamentos; o máximo é ${IMPORT_MAX_ENTRIES}.` });
+      return;
+    }
+    if (unknownCategories === "create") await createCategories(selected);
+
+    const batchId = new Types.ObjectId();
+    const ownerId = req.user!._id;
+    const rules = await lateRules();
+    const docs: IFinanceEntry[] = [];
+    const failed: { line: number; message: string }[] = [];
+    let imported = 0;
+    for (const item of selected) {
+      const { row } = item;
+      const base: Partial<IFinanceEntry> = {
+        type: row.type,
+        description: row.description,
+        client: row.client,
+        category: row.category,
+        value: row.value,
+        date: row.date,
+        status: row.status,
+        payment: row.payment,
+        cashbox: row.cashbox,
+        bank: row.bank,
+        notes: row.notes,
+        importBatchId: batchId,
+        ...(row.paidAt ? { paidAt: row.paidAt } : {}),
+      };
+      // Mesma regra do lançamento manual: parcelas mensais a partir da data, a 1ª com a situação informada.
+      const rowDocs =
+        row.installments > 1
+          ? await buildInstalledEntries(ownerId, base, {}, row.installments, rules)
+          : [new FinanceEntry({ ...base, ownerId, ...(row.installment ? { installment: row.installment } : {}) })];
+      if (row.installments <= 1) applySettlement(rowDocs[0], rules);
+      try {
+        await Promise.all(rowDocs.map((doc) => doc.validate()));
+        docs.push(...rowDocs);
+        imported += 1;
+      } catch (error) {
+        failed.push({ line: item.line, message: error instanceof Error ? error.message : "Linha inválida." });
+      }
+    }
+    for (let start = 0; start < docs.length; start += 500) await FinanceEntry.insertMany(docs.slice(start, start + 500));
+
+    const errors = results.filter((item) => item.errors.length).map((item) => ({ line: item.line, message: item.errors.map((error) => error.message).join(" ") }));
+    res.status(201).json({
+      data: {
+        batchId: docs.length ? String(batchId) : "",
+        imported,
+        entries: docs.length,
+        skipped: results.filter((item, index) => !item.errors.length && item.duplicate && !forced.has(index)).length,
+        errors: [...errors, ...failed],
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** GET /finance/imports — últimas importações (para desfazer depois). */
+export async function listImports(req: Request, res: Response, next: NextFunction) {
+  try {
+    const rows = await FinanceEntry.aggregate<{ _id: Types.ObjectId; count: number; createdAt: Date; first: string; last: string }>([
+      { $match: { ...recordScope(req), importBatchId: { $exists: true } } },
+      { $group: { _id: "$importBatchId", count: { $sum: 1 }, createdAt: { $min: "$createdAt" }, first: { $min: "$date" }, last: { $max: "$date" } } },
+      { $sort: { createdAt: -1 } },
+      { $limit: 5 },
+    ]);
+    res.json({ data: rows.map((row) => ({ batchId: String(row._id), count: row.count, createdAt: row.createdAt, firstDate: row.first, lastDate: row.last })) });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** DELETE /finance/import/:batchId — desfaz uma importação (apaga os lançamentos daquele lote). */
+export async function undoImport(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!isValidObjectId(req.params.batchId)) {
+      res.status(400).json({ error: "Importação inválida." });
+      return;
+    }
+    const result = await FinanceEntry.deleteMany({ ...recordScope(req), importBatchId: new Types.ObjectId(req.params.batchId) });
+    if (!result.deletedCount) {
+      res.status(404).json({ error: "Importação não encontrada ou já desfeita." });
+      return;
+    }
+    res.json({ data: { deleted: result.deletedCount } });
   } catch (error) {
     next(error);
   }

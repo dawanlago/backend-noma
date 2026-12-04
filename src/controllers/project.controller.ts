@@ -11,6 +11,8 @@ import User from "../models/User";
 import { notify } from "../lib/notifications";
 import { removeEvent, syncTask } from "../lib/googleCalendar";
 import { projectScope, seesAllProjects } from "../lib/projectAccess";
+import { DURATION_UNITS, PROJECT_KINDS, sanitizeDuration, type DurationUnit, type ProjectKind } from "../lib/projectDuration";
+import { decorateTasks, normalizeAssignees, notifyNewMembers } from "../lib/taskAccess";
 import { clampPercent, countTasks, progressFromCounts, type TaskCounts } from "../lib/projectProgress";
 
 const OBJECT_ID = /^[a-f0-9]{24}$/;
@@ -71,6 +73,9 @@ async function applyBody(req: Request, project: IProject, body: Record<string, u
   if (typeof body.status === "string" && PROJECT_STATUSES.includes(body.status as ProjectStatus)) project.status = body.status as ProjectStatus;
   if (body.startDate !== undefined) project.startDate = dateOnly(body.startDate);
   if (body.dueDate !== undefined) project.dueDate = dateOnly(body.dueDate);
+  if (typeof body.kind === "string" && PROJECT_KINDS.includes(body.kind as ProjectKind)) project.kind = body.kind as ProjectKind;
+  if (typeof body.durationUnit === "string" && DURATION_UNITS.includes(body.durationUnit as DurationUnit)) project.durationUnit = body.durationUnit as DurationUnit;
+  if (body.durationValue !== undefined) project.durationValue = sanitizeDuration(body.durationValue, project.durationUnit);
   if (body.value !== undefined) project.value = Math.max(0, Math.round((Number(body.value) || 0) * 100) / 100);
   if (body.supervisorId !== undefined) project.supervisorId = idOrUndefined(body.supervisorId);
   // Trocar o responsável: quem vê só os próprios projetos não passa o projeto para outra pessoa.
@@ -175,15 +180,10 @@ async function findProject(req: Request) {
   return Project.findOne({ _id: req.params.id, ...projectScope(req) });
 }
 
-async function withTaskNames<T extends { ownerId?: unknown }>(tasks: T[]) {
-  const ids = [...new Set(tasks.map((task) => String(task.ownerId)).filter((id) => isValidObjectId(id)))];
-  const users = ids.length ? await User.find({ _id: { $in: ids } }).select("name avatarUrl").lean() : [];
-  const byId = new Map(users.map((user) => [String(user._id), user]));
-  return tasks.map((task) => ({
-    ...task,
-    ownerName: byId.get(String(task.ownerId))?.name || "",
-    ownerAvatar: byId.get(String(task.ownerId))?.avatarUrl || "",
-  }));
+/** Demandas com nomes/fotos do responsável e dos membros (sem o texto dos comentários). */
+async function withTaskNames<T extends { ownerId?: unknown; assigneeIds?: unknown[]; comments?: unknown[] }>(tasks: T[]) {
+  const data = await decorateTasks(tasks);
+  return data.map(({ comments: _comments, projectPhases: _phases, ...rest }) => rest);
 }
 
 /** Projeto completo: progresso, demandas e títulos dos documentos ligados. */
@@ -376,6 +376,8 @@ function applyTaskBody(task: ITask, project: IProject, body: Record<string, unkn
   }
   const ownerId = idOrUndefined(body.ownerId);
   if (ownerId) task.ownerId = ownerId;
+  if (body.assigneeIds !== undefined) task.assigneeIds = normalizeAssignees(body.assigneeIds, task.ownerId);
+  else if (ownerId) task.assigneeIds = task.assigneeIds.filter((id) => String(id) !== String(task.ownerId));
 }
 
 async function notifyAssignee(req: Request, task: ITask, project: IProject) {
@@ -403,6 +405,7 @@ export async function createProjectTask(req: Request, res: Response, next: NextF
     await task.save();
     await syncTask(task);
     await notifyAssignee(req, task, project);
+    await notifyNewMembers(req, task, [task.ownerId]);
     const [data] = await withTaskNames([task.toObject()]);
     res.status(201).json({ data });
   } catch (error) {
@@ -421,6 +424,7 @@ export async function updateProjectTask(req: Request, res: Response, next: NextF
       return;
     }
     const previousOwner = String(task.ownerId);
+    const previousMembers = [task.ownerId, ...task.assigneeIds].map(String);
     applyTaskBody(task, project, (req.body || {}) as Record<string, unknown>);
     const reassigned = String(task.ownerId) !== previousOwner;
     // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.
@@ -431,6 +435,7 @@ export async function updateProjectTask(req: Request, res: Response, next: NextF
     await task.save();
     await syncTask(task);
     if (reassigned) await notifyAssignee(req, task, project);
+    await notifyNewMembers(req, task, [...previousMembers, task.ownerId]);
     const [data] = await withTaskNames([task.toObject()]);
     res.json({ data });
   } catch (error) {

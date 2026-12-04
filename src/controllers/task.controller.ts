@@ -1,15 +1,36 @@
 import type { NextFunction, Request, Response } from "express";
-import { isValidObjectId } from "mongoose";
+import { isValidObjectId, Types } from "mongoose";
 import Lead from "../models/Lead";
 import Task, { type ITask } from "../models/Task";
 import Project from "../models/Project";
+import User from "../models/User";
+import { notify } from "../lib/notifications";
 import { projectScope } from "../lib/projectAccess";
-import { ownerScope, recordScope, withOwnerNames } from "../lib/ownership";
+import { recordScope } from "../lib/ownership";
 import { removeEvent, syncTask } from "../lib/googleCalendar";
 import { acrossOrgs, currentOrgId } from "../lib/tenant";
+import {
+  decorateTasks,
+  findAccessibleTask,
+  normalizeAssignees,
+  notifyNewMembers,
+  taskLink,
+  taskListScope,
+  taskRecordScope,
+} from "../lib/taskAccess";
 
-function applyBody(task: ITask, body: Record<string, unknown>) {
-  if (typeof body.title === "string") task.title = body.title.trim();
+/** Quem vê todas as atividades da empresa (admin ou equivalente). */
+function seesAllTasks(req: Request) {
+  return Object.keys(taskRecordScope(req)).length === 0;
+}
+
+async function validUserId(value: unknown) {
+  if (typeof value !== "string" || !isValidObjectId(value)) return undefined;
+  return (await User.exists({ _id: value })) ? new Types.ObjectId(value) : undefined;
+}
+
+async function applyBody(req: Request, task: ITask, body: Record<string, unknown>) {
+  if (typeof body.title === "string" && body.title.trim()) task.title = body.title.trim();
   if (typeof body.notes === "string") task.notes = body.notes;
   if (typeof body.type === "string") task.type = body.type.trim();
   if (typeof body.dueDate === "string") task.dueDate = body.dueDate.slice(0, 10);
@@ -23,24 +44,44 @@ function applyBody(task: ITask, body: Record<string, unknown>) {
   if (body.leadId !== undefined) {
     task.leadId = typeof body.leadId === "string" && isValidObjectId(body.leadId) ? (body.leadId as never) : undefined;
   }
+  if (body.ownerId !== undefined) {
+    const ownerId = await validUserId(body.ownerId);
+    if (ownerId) task.ownerId = ownerId;
+  }
+  if (body.assigneeIds !== undefined) task.assigneeIds = normalizeAssignees(body.assigneeIds, task.ownerId);
+  else if (task.isModified("ownerId")) task.assigneeIds = task.assigneeIds.filter((id) => String(id) !== String(task.ownerId));
+  // Etapa: só entre as etapas do projeto da demanda.
+  if (body.phaseId !== undefined && task.projectId) {
+    const phaseId = typeof body.phaseId === "string" ? body.phaseId : "";
+    const project = await Project.findById(task.projectId).select("phases._id").lean();
+    task.phaseId = project?.phases.some((phase) => String(phase._id) === phaseId) ? new Types.ObjectId(phaseId) : undefined;
+  }
 }
 
-/** Anexa o nome da negociação para mostrar no checklist. */
-async function withLeadNames<T extends { leadId?: unknown }>(tasks: T[]) {
-  const ids = [...new Set(tasks.map((task) => String(task.leadId || "")).filter(Boolean))];
-  const leads = ids.length ? await Lead.find({ _id: { $in: ids } }).select("name").lean() : [];
-  const names = new Map(leads.map((lead) => [String(lead._id), lead.name]));
-  return tasks.map((task) => ({ ...task, leadName: task.leadId ? names.get(String(task.leadId)) || "" : "" }));
+/**
+ * Quem só vê as próprias atividades e passa a responsabilidade para outra pessoa continua
+ * como membro (senão perderia o acesso à atividade que acabou de criar/editar).
+ */
+function keepActorAccess(req: Request, task: ITask) {
+  if (seesAllTasks(req)) return;
+  const actor = String(req.user!._id);
+  if (String(task.ownerId) === actor || task.assigneeIds.some((id) => String(id) === actor)) return;
+  task.assigneeIds.push(req.user!._id as Types.ObjectId);
 }
 
-/** GET /tasks?leadId=&projectId=&status=pending|done&from=YYYY-MM-DD&to=YYYY-MM-DD */
+/** Saída da API: nomes/fotos; os comentários completos só no detalhe. */
+async function present<T extends { ownerId?: unknown; assigneeIds?: unknown[]; comments?: unknown[] }>(tasks: T[], withComments = false) {
+  const data = await decorateTasks(tasks);
+  return withComments ? data : data.map(({ comments: _comments, ...rest }) => rest);
+}
+
+/** GET /tasks?leadId=&projectId=&status=pending|done&from=YYYY-MM-DD&to=YYYY-MM-DD&ownerId= */
 export async function listTasks(req: Request, res: Response, next: NextFunction) {
   try {
-    const filter: Record<string, unknown> = { ...ownerScope(req) };
+    let filter: Record<string, unknown> = { ...taskListScope(req) };
     if (typeof req.query.leadId === "string" && isValidObjectId(req.query.leadId)) {
       // No painel da negociação, mostra as atividades dela de qualquer pessoa com acesso.
-      delete filter.ownerId;
-      filter.leadId = req.query.leadId;
+      filter = { leadId: req.query.leadId };
       const lead = await Lead.exists({ _id: req.query.leadId, ...recordScope(req) });
       if (!lead) {
         res.json({ data: [] });
@@ -49,8 +90,7 @@ export async function listTasks(req: Request, res: Response, next: NextFunction)
     }
     if (typeof req.query.projectId === "string" && isValidObjectId(req.query.projectId)) {
       // Demandas do projeto: de qualquer responsável, para quem acessa o projeto.
-      delete filter.ownerId;
-      filter.projectId = req.query.projectId;
+      filter = { projectId: req.query.projectId };
       const project = await Project.exists({ _id: req.query.projectId, ...projectScope(req) });
       if (!project) {
         res.json({ data: [] });
@@ -69,7 +109,7 @@ export async function listTasks(req: Request, res: Response, next: NextFunction)
         Number(a.done) - Number(b.done) ||
         `${a.dueDate || "9999"} ${a.time || "99:99"}`.localeCompare(`${b.dueDate || "9999"} ${b.time || "99:99"}`),
     );
-    const data = await withOwnerNames(await withLeadNames(docs));
+    const data = await present(docs);
     // Agenda: compromissos da própria pessoa nas outras empresas em que ela trabalha (só leitura).
     if (req.query.otherOrgs === "1" && !filter.leadId && !filter.projectId) {
       res.json({ data: [...data, ...(await otherOrgTasks(req, filter.dueDate))] });
@@ -96,6 +136,7 @@ async function otherOrgTasks(req: Request, dueDate: unknown) {
       orgId: { $in: others.map((org) => org._id) },
       dueDate: dueDate || { $ne: "" },
     })
+      .select("-comments")
       .sort({ dueDate: 1, time: 1 })
       .limit(500)
       .lean()
@@ -104,14 +145,47 @@ async function otherOrgTasks(req: Request, dueDate: unknown) {
   return docs.map((task) => ({ ...task, ownerName: req.user!.name, leadName: "", orgName: names.get(String(task.orgId)) || "" }));
 }
 
+/** GET /tasks/:id — detalhe com comentários (painel da atividade). */
+export async function getTask(req: Request, res: Response, next: NextFunction) {
+  try {
+    const task = await findAccessibleTask(req, String(req.params.id));
+    if (!task) {
+      res.status(404).json({ error: "Atividade não encontrada." });
+      return;
+    }
+    const [data] = await present([task.toObject()], true);
+    res.json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
 export async function createTask(req: Request, res: Response, next: NextFunction) {
   try {
+    const body = (req.body || {}) as Record<string, unknown>;
     const task = new Task({ ownerId: req.user!._id });
-    applyBody(task, req.body);
+    // Demanda de um projeto criada pelas Atividades: só em projetos a que a pessoa tem acesso.
+    if (typeof body.projectId === "string" && isValidObjectId(body.projectId)) {
+      const project = await Project.findOne({ _id: body.projectId, ...projectScope(req) }).select("phases._id leadId").lean();
+      if (!project) {
+        res.status(404).json({ error: "Projeto não encontrado." });
+        return;
+      }
+      task.projectId = project._id;
+      if (project.leadId && body.leadId === undefined) task.leadId = project.leadId;
+      if (project.phases?.[0] && body.phaseId === undefined) task.phaseId = project.phases[0]._id;
+    }
+    await applyBody(req, task, body);
+    if (!task.title) {
+      res.status(400).json({ error: "Informe o título da atividade." });
+      return;
+    }
+    keepActorAccess(req, task);
     await task.save();
     await syncTask(task);
-    const [data] = await withLeadNames([task.toJSON()]);
-    res.status(201).json({ data: { ...data, ownerName: req.user!.name } });
+    await notifyNewMembers(req, task, [req.user!._id]);
+    const [data] = await present([task.toObject()], true);
+    res.status(201).json({ data });
   } catch (error) {
     next(error);
   }
@@ -119,18 +193,28 @@ export async function createTask(req: Request, res: Response, next: NextFunction
 
 export async function updateTask(req: Request, res: Response, next: NextFunction) {
   try {
-    const task = await Task.findOne({ _id: req.params.id, ...recordScope(req) });
+    const task = await findAccessibleTask(req, String(req.params.id));
     if (!task) {
       res.status(404).json({ error: "Atividade não encontrada." });
       return;
     }
-    applyBody(task, req.body);
+    const previousOwner = String(task.ownerId);
+    const previousMembers = [task.ownerId, ...task.assigneeIds].map(String);
+    await applyBody(req, task, (req.body || {}) as Record<string, unknown>);
+    // Quem passou a própria atividade para outra pessoa continua com acesso.
+    if (String(task.ownerId) !== previousOwner && previousOwner === String(req.user!._id)) keepActorAccess(req, task);
+    // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.
+    if (String(task.ownerId) !== previousOwner && task.googleEventId) {
+      await removeEvent(previousOwner, task.googleEventId);
+      task.googleEventId = "";
+    }
     const completed = task.isModified("done") || task.isModified("status");
     await task.save();
     await syncTask(task);
+    await notifyNewMembers(req, task, previousMembers);
     // Atividade concluída numa negociação conta como último contato.
     if (completed && task.done && task.leadId) await Lead.updateOne({ _id: task.leadId }, { $set: { lastContactAt: new Date() } }, { timestamps: false });
-    const [data] = await withLeadNames([task.toJSON()]);
+    const [data] = await present([task.toObject()], true);
     res.json({ data });
   } catch (error) {
     next(error);
@@ -139,13 +223,67 @@ export async function updateTask(req: Request, res: Response, next: NextFunction
 
 export async function deleteTask(req: Request, res: Response, next: NextFunction) {
   try {
-    const task = await Task.findOneAndDelete({ _id: req.params.id, ...recordScope(req) });
+    const task = await findAccessibleTask(req, String(req.params.id));
     if (!task) {
       res.status(404).json({ error: "Atividade não encontrada." });
       return;
     }
+    await task.deleteOne();
     if (task.googleEventId) await removeEvent(String(task.ownerId), task.googleEventId);
     res.status(204).send();
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** POST /tasks/:id/comments { text } */
+export async function addTaskComment(req: Request, res: Response, next: NextFunction) {
+  try {
+    const text = typeof req.body?.text === "string" ? req.body.text.trim().slice(0, 5000) : "";
+    if (!text) {
+      res.status(400).json({ error: "Escreva o comentário." });
+      return;
+    }
+    const task = await findAccessibleTask(req, String(req.params.id));
+    if (!task) {
+      res.status(404).json({ error: "Atividade não encontrada." });
+      return;
+    }
+    task.comments.push({ userId: req.user!._id, userName: req.user!.name, text, at: new Date() });
+    await task.save();
+    await notify(
+      [task.ownerId, ...task.assigneeIds].filter((id) => String(id) !== String(req.user!._id)),
+      {
+        type: "task_comment",
+        title: `${req.user!.name} comentou em: ${task.title}`,
+        body: text.length > 140 ? `${text.slice(0, 140)}…` : text,
+        link: taskLink(task),
+      },
+    );
+    const [data] = await present([task.toObject()], true);
+    res.status(201).json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** DELETE /tasks/:id/comments/:commentId — só o autor (ou admin) apaga. */
+export async function deleteTaskComment(req: Request, res: Response, next: NextFunction) {
+  try {
+    const task = await findAccessibleTask(req, String(req.params.id));
+    const comment = task?.comments.id(String(req.params.commentId));
+    if (!task || !comment) {
+      res.status(404).json({ error: "Comentário não encontrado." });
+      return;
+    }
+    if (String(comment.userId) !== String(req.user!._id) && req.user!.role !== "admin") {
+      res.status(403).json({ error: "Só quem escreveu pode apagar o comentário." });
+      return;
+    }
+    comment.deleteOne();
+    await task.save();
+    const [data] = await present([task.toObject()], true);
+    res.json({ data });
   } catch (error) {
     next(error);
   }

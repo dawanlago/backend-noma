@@ -6,6 +6,8 @@ import type { AccessLevel, UserRole } from "../types";
 export interface IMembership {
   orgId: Types.ObjectId;
   role: UserRole;
+  /** Função personalizada da empresa (Comercial, Financeiro...). Sem ela vale a função do sistema (`role`). */
+  roleId?: Types.ObjectId | null;
   /** módulo → "none" | "own" (só o que criou) | "all" (tudo da empresa). O admin tem "all" em tudo. */
   access: Record<string, AccessLevel>;
 }
@@ -72,6 +74,7 @@ const UserSchema = new Schema<IUser>(
           {
             orgId: { type: Schema.Types.ObjectId, ref: "Organization", required: true },
             role: { type: String, enum: ["admin", "manager", "seller"], default: "seller" },
+            roleId: { type: Schema.Types.ObjectId, ref: "Role", default: null },
             access: { type: Schema.Types.Mixed, default: {} },
           },
           { _id: false, minimize: false },

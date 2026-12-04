@@ -1,5 +1,6 @@
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
 import { tenantPlugin } from "../lib/tenant";
+import { DURATION_UNITS, PROJECT_KINDS, computeEndDate, type DurationUnit, type ProjectKind } from "../lib/projectDuration";
 
 export const PROJECT_STATUSES = ["planejamento", "em_andamento", "pausado", "concluido", "cancelado"] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
@@ -39,6 +40,13 @@ export interface IProject extends Document {
   /** YYYY-MM-DD (opcional). */
   startDate: string;
   dueDate: string;
+  /** Único (avulso) ou recorrente (contrato com duração). */
+  kind: ProjectKind;
+  /** Duração do projeto/contrato a partir do início (0 = não informada). */
+  durationValue: number;
+  durationUnit: DurationUnit;
+  /** Fim calculado (início + duração, inclusivo). Vazio sem início ou duração. */
+  endDate: string;
   phases: Types.DocumentArray<IProjectPhase & Types.Subdocument>;
   notes: string;
   completedAt?: Date;
@@ -71,6 +79,10 @@ const ProjectSchema = new Schema<IProject>(
     status: { type: String, enum: PROJECT_STATUSES, default: "planejamento" },
     startDate: DATE,
     dueDate: DATE,
+    kind: { type: String, enum: PROJECT_KINDS, default: "unico" },
+    durationValue: { type: Number, min: 0, max: 3650, default: 0 },
+    durationUnit: { type: String, enum: DURATION_UNITS, default: "meses" },
+    endDate: DATE,
     phases: { type: [PhaseSchema], default: [] },
     notes: { type: String, default: "" },
     completedAt: { type: Date },
@@ -80,6 +92,7 @@ const ProjectSchema = new Schema<IProject>(
 
 ProjectSchema.pre("save", function syncDerived() {
   if (this.isNew && !this.createdBy) this.createdBy = this.ownerId;
+  this.endDate = computeEndDate(this.startDate, this.durationValue, this.durationUnit);
   if (this.isModified("status")) this.completedAt = this.status === "concluido" ? this.completedAt || new Date() : undefined;
 });
 

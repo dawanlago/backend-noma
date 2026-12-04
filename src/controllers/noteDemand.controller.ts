@@ -1,6 +1,8 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { NextFunction, Request, Response } from "express";
 import { isValidObjectId } from "mongoose";
+import { aiClient } from "../lib/ai";
+import { extractDemandsLocal } from "../lib/demandRules";
 import { syncTask } from "../lib/googleCalendar";
 import {
   DemandsFailedError,
@@ -21,8 +23,8 @@ import User from "../models/User";
 import { visibleTo, withNames } from "./note.controller";
 
 /*
- * Demandas da ata: POST /notes/:id/demands/extract pede ao Claude o que é tarefa na anotação
- * e guarda a lista na própria anotação; cada demanda pode virar uma atividade (Task).
+ * Demandas da ata: POST /notes/:id/demands/extract separa o que é tarefa na anotação (por padrão
+ * com a leitura local, sem IA e sem custo; com o Claude só quando pedido) e guarda a lista na própria anotação; cada demanda pode virar uma atividade (Task).
  * Quem enxerga a anotação pode extrair e cadastrar (a atividade nasce no nome de quem cadastra
  * ou do responsável escolhido).
  */
@@ -76,9 +78,19 @@ function aiError(res: Response, error: unknown) {
   return false;
 }
 
+/** GET /notes/demands/ai-available — se dá para refinar as demandas com o Claude (chave configurada). */
+export async function noteDemandsAiAvailable(_req: Request, res: Response, next: NextFunction) {
+  try {
+    res.json({ data: { available: Boolean(await aiClient()) } });
+  } catch (error) {
+    next(error);
+  }
+}
+
 /**
- * POST /notes/:id/demands/extract — lê a anotação com o Claude e substitui as demandas ainda não
- * cadastradas pela nova lista (as já cadastradas continuam, sem repetir).
+ * POST /notes/:id/demands/extract { mode?: "local" | "ai" } — lê a anotação e substitui as demandas
+ * ainda não cadastradas pela nova lista (as já cadastradas continuam, sem repetir).
+ * "local" (padrão): regras de texto, na hora e sem custo. "ai": Claude (gasta créditos da Anthropic).
  */
 export async function extractNoteDemands(req: Request, res: Response, next: NextFunction) {
   try {
@@ -98,12 +110,12 @@ export async function extractNoteDemands(req: Request, res: Response, next: Next
     }
     const [users, settings] = await Promise.all([orgUsers(req), getSettings()]);
     const team = users.filter(inOrg(req));
-    const found = await extractDemands({
-      title: note.title,
-      content: note.content,
-      companyName: settings?.companyName || "",
-      people: team.map((user) => user.name),
-    });
+    const mode = (req.body as { mode?: unknown } | undefined)?.mode === "ai" ? "ai" : "local";
+    const people = team.map((user) => user.name);
+    const found =
+      mode === "ai"
+        ? await extractDemands({ title: note.title, content: note.content, companyName: settings?.companyName || "", people })
+        : extractDemandsLocal({ content: note.content, people });
 
     const registered = (note.demands || []).filter((demand) => demand.taskId);
     const seen = new Set(registered.map((demand) => normalizeTitle(demand.title)));
@@ -119,10 +131,10 @@ export async function extractNoteDemands(req: Request, res: Response, next: Next
     // Sem mexer no updatedAt: extrair demandas não é editar a anotação.
     await Note.updateOne(
       { _id: note._id },
-      { $set: { demands: [...registered, ...fresh], demandsExtractedAt: new Date(), demandsRev: note.rev || 0 } },
+      { $set: { demands: [...registered, ...fresh], demandsExtractedAt: new Date(), demandsRev: note.rev || 0, demandsMode: mode } },
       { timestamps: false },
     );
-    res.json({ data: await noteData(note._id), meta: { found: found.length, added: fresh.length } });
+    res.json({ data: await noteData(note._id), meta: { found: found.length, added: fresh.length, mode } });
   } catch (error) {
     if (aiError(res, error)) return;
     next(error);
