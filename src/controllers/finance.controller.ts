@@ -10,6 +10,7 @@ import { ownerScope, recordScope, stripOwner, withOwnerNames } from "../lib/owne
 import { computeLateCharge, entryTotal, normalizeRules, todayBR, type LateChargeRules } from "../lib/lateCharge";
 import { getSettings } from "../lib/seedDefaults";
 import { splitInstallments } from "../lib/installments";
+import { isCardPayment, normalizeCardSale, rememberCardFee, splitProportional, type CardFeeMemory, type CardSale } from "../lib/cardFee";
 import OptionItem from "../models/OptionItem";
 import {
   IMPORT_FIELDS,
@@ -82,6 +83,59 @@ function cleanInterest(body: Record<string, unknown>) {
 }
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Tira do corpo os campos da taxa do cartão (tratados à parte); `netAmount` é sempre calculado. */
+function stripCardFields(body: Record<string, unknown>) {
+  delete body.cardFee;
+  delete body.cardFeeRate;
+  delete body.cardPlan;
+  delete body.netAmount;
+}
+
+/** Taxa do cartão só vale em entradas e nunca passa do valor bruto (valor + juros). */
+function cardSaleFor(body: Partial<IFinanceEntry>, sale: CardSale): CardSale {
+  if (body.type !== "income") return { ...sale, cardFee: 0, cardFeeRate: 0, cardPlan: undefined };
+  const gross = (Number(body.value) || 0) + (Number(body.interest) || 0);
+  return { ...sale, cardFee: MONEY(Math.min(sale.cardFee, Math.max(0, gross))) };
+}
+
+/** Guarda a última taxa usada para esta forma de pagamento/parcelas (pré-preenche a próxima venda). */
+async function rememberSaleFee(payment: string, sale: CardSale) {
+  if (!(sale.cardFee > 0) || !(sale.cardFeeRate > 0) || !isCardPayment(payment)) return;
+  try {
+    const settings = await getSettings();
+    const list: CardFeeMemory[] = (settings.cardFees || []).map((item) => ({
+      key: item.key,
+      payment: item.payment,
+      receive: item.receive,
+      installments: item.installments,
+      rate: item.rate,
+      updatedAt: item.updatedAt,
+    }));
+    settings.set(
+      "cardFees",
+      rememberCardFee(list, {
+        payment,
+        receive: sale.cardPlan?.receive || "installments",
+        installments: sale.cardPlan?.installments || sale.count,
+        rate: sale.cardFeeRate,
+      }),
+    );
+    await settings.save();
+  } catch {
+    // Lembrar a taxa é conveniência: não impede o lançamento.
+  }
+}
+
+/** GET /finance/card-fees — últimas taxas de cartão usadas, para pré-preencher. */
+export async function listCardFees(_req: Request, res: Response, next: NextFunction) {
+  try {
+    const settings = await getSettings();
+    res.json({ data: (settings.cardFees || []).map((item) => ({ payment: item.payment, receive: item.receive, installments: item.installments, rate: item.rate, key: item.key })) });
+  } catch (error) {
+    next(error);
+  }
+}
 
 async function lateRules(): Promise<LateChargeRules> {
   return normalizeRules((await getSettings()).finance);
@@ -190,18 +244,28 @@ export async function createEntry(req: Request, res: Response, next: NextFunctio
     delete body.installment;
     delete body.installmentGroupId;
     delete body.importBatchId;
+    if (Math.floor(Number(installments) || 1) > 60) {
+      res.status(400).json({ error: "Use no máximo 60 parcelas." });
+      return;
+    }
+    const sale = cardSaleFor(body, normalizeCardSale({ ...(body as Record<string, unknown>), installments }));
+    stripCardFields(body as Record<string, unknown>);
     const links = linkUpdates(body as Record<string, unknown>);
-    const count = Math.floor(Number(installments) || 1);
+    const count = sale.count;
     if (count > 1) {
-      if (count > 60) {
-        res.status(400).json({ error: "Use no máximo 60 parcelas." });
-        return;
-      }
-      const data = await createInstalledEntries(req, body, links.set, count);
+      const data = await createInstalledEntries(req, { ...body, cardFee: sale.cardFee, cardFeeRate: sale.cardFeeRate, cardPlan: sale.cardPlan }, links.set, count);
+      await rememberSaleFee(String(body.payment || ""), sale);
       res.status(201).json({ data: data[0], meta: { installments: data } });
       return;
     }
-    const entry = new FinanceEntry({ ...body, ...links.set, ownerId: req.user!._id });
+    const entry = new FinanceEntry({
+      ...body,
+      ...links.set,
+      ownerId: req.user!._id,
+      cardFee: sale.cardFee,
+      cardFeeRate: sale.cardFeeRate,
+      ...(sale.cardPlan ? { cardPlan: sale.cardPlan } : {}),
+    });
     await fillClientName(entry);
     applySettlement(entry, await lateRules());
     await entry.validate();
@@ -220,6 +284,7 @@ export async function createEntry(req: Request, res: Response, next: NextFunctio
       entry.recurringId = series._id;
     }
     await entry.save();
+    await rememberSaleFee(entry.payment, sale);
     res.status(201).json({ data: entry.toJSON() });
   } catch (error) {
     next(error);
@@ -249,7 +314,9 @@ async function buildInstalledEntries(
 ) {
   const groupId = new Types.ObjectId();
   const firstDate = typeof body.date === "string" ? body.date : "";
-  const parts = ISO_DATE.test(firstDate) ? splitInstallments(Number(body.value) || 0, Number(body.interest) || 0, count, firstDate) : [];
+  const parts = ISO_DATE.test(firstDate)
+    ? splitInstallments(Number(body.value) || 0, Number(body.interest) || 0, count, firstDate, Number(body.cardFee) || 0)
+    : [];
   const docs: IFinanceEntry[] = [];
   for (const part of parts) {
     const entry = new FinanceEntry({
@@ -258,6 +325,7 @@ async function buildInstalledEntries(
       ownerId,
       value: part.value,
       interest: part.interest,
+      cardFee: part.cardFee,
       date: part.date,
       installment: { number: part.number, total: count },
       installmentGroupId: groupId,
@@ -271,6 +339,14 @@ async function buildInstalledEntries(
     docs.push(entry);
   }
   return docs;
+}
+
+/** Edição: taxa do cartão (R$ e %) informada; `cardPlan` não muda (é como a venda foi lançada). */
+function cardFieldsUpdate(body: Record<string, unknown>) {
+  const set: Record<string, unknown> = {};
+  if (body.cardFee !== undefined) set.cardFee = MONEY(Math.max(0, Number(body.cardFee) || 0));
+  if (body.cardFeeRate !== undefined) set.cardFeeRate = Math.min(100, Math.max(0, Math.round((Number(body.cardFeeRate) || 0) * 100) / 100));
+  return set;
 }
 
 export async function updateEntry(req: Request, res: Response, next: NextFunction) {
@@ -287,8 +363,13 @@ export async function updateEntry(req: Request, res: Response, next: NextFunctio
     delete body.importBatchId;
     cleanSettlementBody(body as Record<string, unknown>);
     cleanInterest(body as Record<string, unknown>);
+    const cardUpdate = cardFieldsUpdate(body as Record<string, unknown>);
+    stripCardFields(body as Record<string, unknown>);
     const links = linkUpdates(body as Record<string, unknown>);
-    entry.set({ ...body, ...links.set });
+    entry.set({ ...body, ...links.set, ...cardUpdate });
+    // Taxa do cartão só em entradas e no máximo o valor bruto.
+    if (entry.type !== "income") entry.cardFee = 0;
+    entry.cardFee = MONEY(Math.min(entry.cardFee || 0, Math.max(0, (entry.value || 0) + (entry.interest || 0))));
     links.unset.forEach((key) => entry.set(key, undefined));
     await fillClientName(entry);
     applySettlement(entry, await lateRules());
@@ -428,6 +509,12 @@ export async function createInstallments(req: Request, res: Response, next: Next
       res.status(400).json({ error: "Informe a descrição." });
       return;
     }
+    // Taxa do cartão: total da venda dividido entre as parcelas, proporcional ao valor de cada uma.
+    const sale = normalizeCardSale({ ...body, installments: parcels.length, cardPlan: body.cardPlan });
+    const gross = parcels.reduce((sum, parcel) => sum + parcel.value, 0);
+    sale.cardFee = MONEY(Math.min(sale.cardFee, gross));
+    const parcelFees = splitProportional(sale.cardFee, parcels.map((parcel) => parcel.value));
+    const plan = parcels.length > 1 && sale.cardPlan ? { ...sale.cardPlan, receive: "installments" as const } : sale.cardPlan;
     const links = linkUpdates(body);
     const received = body.firstReceived === true;
     const docs = [];
@@ -447,6 +534,9 @@ export async function createInstallments(req: Request, res: Response, next: Next
         cashbox: String(body.cashbox || ""),
         bank: String(body.bank || ""),
         notes: String(body.notes || ""),
+        cardFee: parcelFees[index] || 0,
+        cardFeeRate: sale.cardFeeRate,
+        ...(plan ? { cardPlan: plan } : {}),
         ...(parcels.length > 1 ? { installment: { number: index + 1, total: parcels.length }, installmentGroupId: groupId } : {}),
         ...links.set,
       });
@@ -456,6 +546,7 @@ export async function createInstallments(req: Request, res: Response, next: Next
     }
     await Promise.all(docs.map((doc) => doc.validate()));
     const saved = await FinanceEntry.insertMany(docs);
+    await rememberSaleFee(String(body.payment || ""), { ...sale, count: parcels.length, cardPlan: plan });
     res.status(201).json({ data: saved.map((doc) => doc.toJSON()) });
   } catch (error) {
     next(error);

@@ -9,7 +9,7 @@ import { projectScope } from "../lib/projectAccess";
 import { recordScope } from "../lib/ownership";
 import { removeEvent, syncTask } from "../lib/googleCalendar";
 import { acrossOrgs, currentOrgId } from "../lib/tenant";
-import { applyDemandFields } from "../lib/taskFields";
+import { MAX_STEPS, applyDemandFields, applyStepChange, stepText } from "../lib/taskFields";
 import {
   decorateTasks,
   findAccessibleTask,
@@ -283,6 +283,72 @@ export async function deleteTaskComment(req: Request, res: Response, next: NextF
       return;
     }
     comment.deleteOne();
+    await task.save();
+    const [data] = await present([task.toObject()], true);
+    res.json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** POST /tasks/:id/steps { text } — nova etapa no fim do checklist da demanda. */
+export async function addTaskStep(req: Request, res: Response, next: NextFunction) {
+  try {
+    const text = stepText(req.body?.text);
+    if (!text) {
+      res.status(400).json({ error: "Escreva a etapa." });
+      return;
+    }
+    const task = await findAccessibleTask(req, String(req.params.id));
+    if (!task) {
+      res.status(404).json({ error: "Atividade não encontrada." });
+      return;
+    }
+    if (task.steps.length >= MAX_STEPS) {
+      res.status(400).json({ error: `Limite de ${MAX_STEPS} etapas por demanda.` });
+      return;
+    }
+    task.steps.push({ text, done: false });
+    await task.save();
+    const [data] = await present([task.toObject()], true);
+    res.status(201).json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** PATCH /tasks/:id/steps/:stepId { done?, text? } — marcar grava quando e quem (não conclui a demanda). */
+export async function updateTaskStep(req: Request, res: Response, next: NextFunction) {
+  try {
+    const task = await findAccessibleTask(req, String(req.params.id));
+    const step = task?.steps.id(String(req.params.stepId));
+    if (!task || !step) {
+      res.status(404).json({ error: "Etapa não encontrada." });
+      return;
+    }
+    const error = applyStepChange(step, (req.body || {}) as Record<string, unknown>, { _id: req.user!._id, name: req.user!.name });
+    if (error) {
+      res.status(400).json({ error });
+      return;
+    }
+    await task.save();
+    const [data] = await present([task.toObject()], true);
+    res.json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** DELETE /tasks/:id/steps/:stepId */
+export async function deleteTaskStep(req: Request, res: Response, next: NextFunction) {
+  try {
+    const task = await findAccessibleTask(req, String(req.params.id));
+    const step = task?.steps.id(String(req.params.stepId));
+    if (!task || !step) {
+      res.status(404).json({ error: "Etapa não encontrada." });
+      return;
+    }
+    step.deleteOne();
     await task.save();
     const [data] = await present([task.toObject()], true);
     res.json({ data });

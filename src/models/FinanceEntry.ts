@@ -1,4 +1,5 @@
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
+import { netAmount } from "../lib/cardFee";
 import { tenantPlugin } from "../lib/tenant";
 import type { FinanceStatus, TransactionType } from "../types";
 
@@ -30,6 +31,14 @@ export interface IFinanceEntry extends Document {
   installmentGroupId?: Types.ObjectId;
   /** Juros do parcelamento/financiamento (R$) desta movimentação: somam no total. */
   interest: number;
+  /** Taxa do cartão (MDR/antecipação) desta movimentação, em R$: é descontada do total. */
+  cardFee: number;
+  /** Taxa do cartão em % do valor bruto (referência). */
+  cardFeeRate: number;
+  /** Líquido = valor + juros − taxa do cartão (sem juros/multa por atraso). Calculado ao salvar. */
+  netAmount: number;
+  /** Venda no cartão: recebida mês a mês ou antecipada, e em quantas vezes o cliente pagou. */
+  cardPlan?: { receive: "installments" | "anticipation"; installments: number };
   /** Boleto da parcela: linha digitável e arquivo (PDF). */
   boletoCode: string;
   boletoUrl: string;
@@ -73,6 +82,16 @@ const FinanceEntrySchema = new Schema<IFinanceEntry>(
     },
     installmentGroupId: { type: Schema.Types.ObjectId },
     interest: { type: Number, min: 0, default: 0 },
+    cardFee: { type: Number, min: 0, default: 0 },
+    cardFeeRate: { type: Number, min: 0, max: 100, default: 0 },
+    netAmount: { type: Number },
+    cardPlan: {
+      type: new Schema(
+        { receive: { type: String, enum: ["installments", "anticipation"] }, installments: { type: Number, min: 1, max: 60 } },
+        { _id: false },
+      ),
+      default: undefined,
+    },
     boletoCode: { type: String, trim: true, default: "" },
     boletoUrl: { type: String, trim: true, default: "" },
     recurringId: { type: Schema.Types.ObjectId, ref: "RecurringExpense" },
@@ -83,6 +102,11 @@ const FinanceEntrySchema = new Schema<IFinanceEntry>(
   },
   { timestamps: true },
 );
+
+// Líquido sempre coerente com valor, juros e taxa do cartão (inclusive em insertMany).
+FinanceEntrySchema.pre("validate", function setNetAmount() {
+  this.netAmount = netAmount(this);
+});
 
 FinanceEntrySchema.index({ ownerId: 1, date: 1 });
 FinanceEntrySchema.index({ recurringId: 1, date: 1 });

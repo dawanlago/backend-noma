@@ -21,6 +21,7 @@ import {
   deleteEntry,
   createInstallments,
   getYearSummary,
+  listCardFees,
   listEntries,
   setGoal,
   updateEntry,
@@ -57,7 +58,18 @@ import {
   updateComment,
   updateLead,
 } from "../controllers/lead.controller";
-import { addTaskComment, createTask, deleteTask, deleteTaskComment, getTask, listTasks, updateTask } from "../controllers/task.controller";
+import {
+  addTaskComment,
+  addTaskStep,
+  createTask,
+  deleteTask,
+  deleteTaskComment,
+  deleteTaskStep,
+  getTask,
+  listTasks,
+  updateTask,
+  updateTaskStep,
+} from "../controllers/task.controller";
 import {
   createGroup,
   createNote,
@@ -75,6 +87,7 @@ import {
 } from "../controllers/note.controller";
 import { dismissNoteDemand, extractNoteDemands, noteDemandsAiAvailable, registerNoteDemand } from "../controllers/noteDemand.controller";
 import { createSpace, deleteSpace, listSpaces, updateSpace } from "../controllers/noteSpace.controller";
+import { createTemplate, deleteTemplate, listTemplates, updateTemplate } from "../controllers/checklistTemplate.controller";
 import {
   createForm,
   deleteForm,
@@ -342,6 +355,9 @@ router.post("/tasks", createTask);
 router.get("/tasks/:id", getTask);
 router.post("/tasks/:id/comments", addTaskComment);
 router.delete("/tasks/:id/comments/:commentId", deleteTaskComment);
+router.post("/tasks/:id/steps", addTaskStep);
+router.patch("/tasks/:id/steps/:stepId", updateTaskStep);
+router.delete("/tasks/:id/steps/:stepId", deleteTaskStep);
 router.patch("/tasks/:id", updateTask);
 router.delete("/tasks/:id", deleteTask);
 
@@ -363,6 +379,10 @@ router.get("/note-spaces", notesAccess, listSpaces);
 router.post("/note-spaces", notesAccess, createSpace);
 router.patch("/note-spaces/:id", notesAccess, updateSpace);
 router.delete("/note-spaces/:id", notesAccess, deleteSpace);
+router.get("/checklist-templates", notesAccess, listTemplates);
+router.post("/checklist-templates", notesAccess, createTemplate);
+router.patch("/checklist-templates/:id", notesAccess, updateTemplate);
+router.delete("/checklist-templates/:id", notesAccess, deleteTemplate);
 router.get("/note-groups", notesAccess, listGroups);
 router.post("/note-groups", notesAccess, createGroup);
 router.patch("/note-groups/:id", notesAccess, updateGroup);
@@ -391,6 +411,7 @@ const financeAccess = requireModule("financeiro");
 router.get("/finance/entries", financeAccess, listEntries);
 router.post("/finance/entries", financeAccess, createEntry);
 router.post("/finance/installments", financeAccess, createInstallments);
+router.get("/finance/card-fees", financeAccess, listCardFees);
 router.post("/finance/import", financeAccess, importEntries);
 router.get("/finance/imports", financeAccess, listImports);
 router.delete("/finance/import/:batchId", financeAccess, undoImport);

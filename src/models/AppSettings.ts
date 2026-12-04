@@ -26,6 +26,8 @@ export interface IAppSettings extends Document {
     monthlyInterest: number;
     graceDays: number;
   };
+  /** Últimas taxas de cartão usadas (por forma de pagamento + recebimento + parcelas), para pré-preencher. */
+  cardFees: { key: string; payment: string; receive: "installments" | "anticipation"; installments: number; rate: number; updatedAt: Date }[];
   /** Listas de opções que já receberam os valores padrão (não recria o que foi apagado). */
   seededLists: string[];
   /** Migrações de dados já aplicadas (rodam uma vez só). */
@@ -83,6 +85,22 @@ const AppSettingsSchema = new Schema<IAppSettings>(
       lateFee: { type: Number, min: 0, max: 100, default: 0 },
       monthlyInterest: { type: Number, min: 0, max: 100, default: 0 },
       graceDays: { type: Number, min: 0, max: 365, default: 0 },
+    },
+    cardFees: {
+      type: [
+        new Schema(
+          {
+            key: { type: String, required: true },
+            payment: { type: String, default: "" },
+            receive: { type: String, enum: ["installments", "anticipation"], default: "installments" },
+            installments: { type: Number, min: 1, max: 60, default: 1 },
+            rate: { type: Number, min: 0, max: 100, default: 0 },
+            updatedAt: { type: Date },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
     },
     seededLists: { type: [String], default: [] },
     migrations: { type: [String], default: [] },

@@ -19,6 +19,7 @@ import {
   sanitizeReview,
   startOfTodayBR,
 } from "../lib/noteSpaces";
+import { accessibleTaskIds, findTaskForNote, historyFilter, mentionView, mentionedTaskIds, syncChecklistWithSteps, type MentionView } from "../lib/noteMentions";
 
 /*
  * Notas e pareceres. Cada nota é de quem escreveu; pode ficar num espaço (grupo de pessoas) e,
@@ -31,7 +32,12 @@ type ShareLike = { userId: unknown; permission?: string };
 
 const permissionOf = (value: unknown) => (value === "edit" ? "edit" : "view");
 
-type LinksLike = { projectId?: unknown; contactId?: unknown; taskId?: unknown; leadId?: unknown };
+type LinksLike = { projectId?: unknown; contactId?: unknown; taskId?: unknown; leadId?: unknown; taskIds?: unknown[] };
+
+/** Demandas vinculadas ou mencionadas nas notas. */
+const taskIdsOf = (notes: { links?: LinksLike }[]) => [
+  ...new Set(notes.flatMap((note) => [note.links?.taskId, ...(note.links?.taskIds || [])]).filter(Boolean).map(String)),
+];
 
 /** Nomes dos registros vinculados (projeto, contato, atividade, lead) para exibir sem outra consulta. */
 async function linkNames(notes: { links?: LinksLike }[]) {
@@ -39,7 +45,7 @@ async function linkNames(notes: { links?: LinksLike }[]) {
   const [projects, contacts, tasks, leads] = await Promise.all([
     collect("projectId").length ? Project.find({ _id: { $in: collect("projectId") } }).select("name").lean() : [],
     collect("contactId").length ? Contact.find({ _id: { $in: collect("contactId") } }).select("name").lean() : [],
-    collect("taskId").length ? Task.find({ _id: { $in: collect("taskId") } }).select("title").lean() : [],
+    taskIdsOf(notes).length ? Task.find({ _id: { $in: taskIdsOf(notes) } }).select("title").lean() : [],
     collect("leadId").length ? Lead.find({ _id: { $in: collect("leadId") } }).select("name").lean() : [],
   ]);
   const map = new Map<string, string>();
@@ -50,15 +56,18 @@ async function linkNames(notes: { links?: LinksLike }[]) {
 
 export async function withNames<T extends { ownerId: unknown; shares?: ShareLike[]; links?: LinksLike }>(notes: T[]) {
   const ids = [...new Set(notes.flatMap((note) => [String(note.ownerId), ...(note.shares || []).map((share) => String(share.userId))]))];
-  const [users, links] = await Promise.all([User.find({ _id: { $in: ids } }).select("name").lean(), linkNames(notes)]);
+  const [users, links] = await Promise.all([User.find({ _id: { $in: ids } }).select("name avatarUrl").lean(), linkNames(notes)]);
   const names = new Map(users.map((user) => [String(user._id), user.name]));
+  const avatars = new Map(users.map((user) => [String(user._id), user.avatarUrl || ""]));
   const linkName = (id: unknown) => (id ? links.get(String(id)) || "" : undefined);
   return notes.map((note) => ({
     ...note,
     kind: (note as { kind?: string }).kind || "nota",
     shared: Boolean((note as { shared?: boolean }).shared),
     ownerName: names.get(String(note.ownerId)) || "",
+    ownerAvatar: avatars.get(String(note.ownerId)) || "",
     linkNames: {
+      tasks: mentionedTaskIds(note.links).map((id) => ({ _id: id, title: links.get(id) || "" })),
       project: linkName(note.links?.projectId),
       contact: linkName(note.links?.contactId),
       task: linkName(note.links?.taskId),
@@ -71,6 +80,36 @@ export async function withNames<T extends { ownerId: unknown; shares?: ShareLike
       permission: permissionOf(share.permission),
     })),
   }));
+}
+
+/**
+ * Detalhe da nota: as demandas mencionadas com as etapas atuais (para quem acessa a demanda) e
+ * os itens do checklist ligados a uma etapa já com o estado dela.
+ */
+async function withMentions<T extends { links?: LinksLike; checklist?: { done: boolean; taskId?: unknown; stepId?: unknown }[] }>(req: Request, note: T) {
+  const ids = [...new Set([...mentionedTaskIds(note.links), ...(note.checklist || []).map((item) => item.taskId).filter(Boolean).map(String)])];
+  const mentions: MentionView[] = [];
+  const accessible = await Promise.all(ids.map((id) => findTaskForNote(req, id)));
+  const missing = ids.filter((_, index) => !accessible[index]);
+  const titles = missing.length ? await Task.find({ _id: { $in: missing } }).select("title done").lean() : [];
+  ids.forEach((id, index) => {
+    const task = accessible[index];
+    if (task) mentions.push(mentionView(task.toObject() as never, true));
+    else {
+      const other = titles.find((item) => String(item._id) === id);
+      if (other) mentions.push(mentionView(other as never, false));
+    }
+  });
+  return { ...note, checklist: syncChecklistWithSteps(note.checklist || [], mentions), mentions };
+}
+
+/** Uma nota pronta para a tela de detalhe (nomes + demandas mencionadas). */
+async function presentOne<T extends { ownerId: unknown; shares?: ShareLike[]; links?: LinksLike; checklist?: { done: boolean; taskId?: unknown; stepId?: unknown }[] }>(
+  req: Request,
+  note: T,
+) {
+  const [named] = await withNames([note]);
+  return withMentions(req, named);
 }
 
 function notFound(res: Response, what = "Anotação") {
@@ -145,20 +184,34 @@ function listFilters(query: Request["query"]) {
   else if (isValidObjectId(spaceId)) filter.spaceId = spaceId;
   if (query.kind === "nota") filter.kind = { $in: ["nota", null] };
   if (query.kind === "parecer") filter.kind = "parecer";
+  if (query.shared === "1") filter.shared = true;
+  const and = historyFilter(query as Record<string, unknown>);
   const q = String(query.q || "").trim().slice(0, 100);
   if (q) {
     const pattern = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-    filter.$and = [{ $or: [{ title: pattern }, { content: pattern }] }];
+    and.push({ $or: [{ title: pattern }, { content: pattern }] });
   }
+  if (and.length) filter.$and = and;
   return filter;
 }
 
-/** Minhas notas, as compartilhadas comigo e as dos meus espaços. */
+/**
+ * Minhas notas, as compartilhadas comigo e as dos meus espaços.
+ * Filtros: ?spaceId= ?kind= ?q= ?shared=1 ?authorId= ?from= ?to= ?projectId= ?contactId= ?leadId= ?taskId=
+ * ?checklist=completo|incompleto. ?sort=recent (mais novas primeiro) e ?limit= (até 200) para o mural e o histórico.
+ */
 export async function listNotes(req: Request, res: Response, next: NextFunction) {
   try {
-    const notes = await Note.find({ ...(await visibleTo(req)), ...listFilters(req.query) })
-      .sort({ order: 1, updatedAt: -1 })
-      .lean();
+    const recent = req.query.sort === "recent";
+    const limit = Math.min(200, Math.max(0, Math.floor(Number(req.query.limit) || 0)));
+    // O filtro de visibilidade é um $or: junta com os demais por $and para não sobrescrever.
+    const { $and: extra = [], ...rest } = listFilters(req.query) as Record<string, unknown> & { $and?: Record<string, unknown>[] };
+    const visible = await visibleTo(req);
+    let query = Note.find({ ...rest, $and: [visible, ...extra] })
+      .sort(recent ? { createdAt: -1 } : { order: 1, updatedAt: -1 });
+    if (recent) query = query.select("-demands");
+    if (limit) query = query.limit(limit);
+    const notes = await query.lean();
     res.json({ data: await withNames(notes) });
   } catch (error) {
     next(error);
@@ -183,8 +236,7 @@ export async function getNote(req: Request, res: Response, next: NextFunction) {
     if (!isValidObjectId(req.params.id)) return notFound(res);
     const doc = await Note.findOne({ _id: req.params.id, ...(await visibleTo(req)) }).lean();
     if (!doc) return notFound(res);
-    const [data] = await withNames([doc]);
-    res.json({ data });
+    res.json({ data: await presentOne(req, doc) });
   } catch (error) {
     next(error);
   }
@@ -214,6 +266,8 @@ export async function createNote(req: Request, res: Response, next: NextFunction
       return;
     }
     const kind = req.body.kind === "parecer" ? "parecer" : "nota";
+    const links = sanitizeLinks(req.body.links);
+    if (links.taskIds) links.taskIds = await accessibleTaskIds(req, links.taskIds);
     const doc = await Note.create({
       ownerId: req.user!._id,
       groupId,
@@ -222,14 +276,13 @@ export async function createNote(req: Request, res: Response, next: NextFunction
       shared: Boolean(spaceId) && req.body.shared === true,
       checklist: sanitizeChecklist(req.body.checklist),
       review: sanitizeReview(req.body.review),
-      links: sanitizeLinks(req.body.links),
+      links,
       attachments: sanitizeAttachments(req.body.attachments),
       title: String(req.body.title || (kind === "parecer" ? "Novo parecer" : "Nova anotação")).trim() || "Sem título",
       content: String(req.body.content || ""),
       order: -Date.now(),
     });
-    const [data] = await withNames([doc.toJSON()]);
-    res.status(201).json({ data });
+    res.status(201).json({ data: await presentOne(req, doc.toJSON()) });
   } catch (error) {
     next(error);
   }
@@ -259,7 +312,12 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
     if (body.kind === "nota" || body.kind === "parecer") set.kind = body.kind;
     if (body.checklist !== undefined) set.checklist = sanitizeChecklist(body.checklist);
     if (body.review !== undefined) set.review = sanitizeReview(body.review);
-    if (body.links !== undefined) set.links = sanitizeLinks(body.links);
+    if (body.links !== undefined) {
+      const links = sanitizeLinks(body.links);
+      // Só entra demanda que a pessoa acessa; as que já estavam (mencionadas por outra pessoa) ficam.
+      if (links.taskIds) links.taskIds = await accessibleTaskIds(req, links.taskIds, mentionedTaskIds(doc.links as LinksLike));
+      set.links = links;
+    }
     if (body.attachments !== undefined) set.attachments = sanitizeAttachments(body.attachments);
     const unset: Record<string, 1> = {};
     if (body.spaceId !== undefined || body.shared !== undefined) {
@@ -283,8 +341,7 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
       set.shared = Boolean(spaceId) && shared;
     }
     if (!Object.keys(set).length && !Object.keys(unset).length) {
-      const [data] = await withNames([doc]);
-      res.json({ data });
+      res.json({ data: await presentOne(req, doc) });
       return;
     }
     const filter: Record<string, unknown> = { _id: doc._id };
@@ -304,8 +361,7 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
       res.status(409).json({ error: "Esta nota foi alterada por outra pessoa — recarregue.", data });
       return;
     }
-    const [data] = await withNames([saved]);
-    res.json({ data });
+    res.json({ data: await presentOne(req, saved) });
   } catch (error) {
     next(error);
   }

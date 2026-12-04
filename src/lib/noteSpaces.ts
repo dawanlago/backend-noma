@@ -69,8 +69,16 @@ export function sanitizeChecklist(value: unknown) {
     .slice(0, 100)
     .map((item) => {
       const raw = (item || {}) as Record<string, unknown>;
-      const entry: { _id?: Types.ObjectId; text: string; done: boolean } = { text: text(raw.text, 300), done: raw.done === true };
+      const entry: { _id?: Types.ObjectId; text: string; done: boolean; taskId?: Types.ObjectId; stepId?: Types.ObjectId } = {
+        text: text(raw.text, 300),
+        done: raw.done === true,
+      };
       if (isValidObjectId(raw._id)) entry._id = new Types.ObjectId(String(raw._id));
+      // Vínculo com uma demanda (e uma etapa dela): a etapa só vale junto com a demanda.
+      if (isValidObjectId(raw.taskId)) {
+        entry.taskId = new Types.ObjectId(String(raw.taskId));
+        if (isValidObjectId(raw.stepId)) entry.stepId = new Types.ObjectId(String(raw.stepId));
+      }
       return entry;
     })
     .filter((item) => item.text);
@@ -79,10 +87,16 @@ export function sanitizeChecklist(value: unknown) {
 const LINK_KEYS = ["projectId", "contactId", "taskId", "leadId"] as const;
 
 /** Vínculos opcionais (ids inválidos são ignorados). */
+export const MAX_MENTIONED_TASKS = 20;
+
 export function sanitizeLinks(value: unknown) {
   const raw = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
-  const links: Partial<Record<(typeof LINK_KEYS)[number], Types.ObjectId>> = {};
+  const links: Partial<Record<(typeof LINK_KEYS)[number], Types.ObjectId>> & { taskIds?: Types.ObjectId[] } = {};
   for (const key of LINK_KEYS) if (isValidObjectId(raw[key])) links[key] = new Types.ObjectId(String(raw[key]));
+  if (Array.isArray(raw.taskIds)) {
+    const ids = [...new Set(raw.taskIds.filter((id) => typeof id === "string" && isValidObjectId(id)).map(String))];
+    if (ids.length) links.taskIds = ids.slice(0, MAX_MENTIONED_TASKS).map((id) => new Types.ObjectId(id));
+  }
   return links;
 }
 

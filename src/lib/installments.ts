@@ -9,6 +9,8 @@ export interface InstallmentPart {
   date: string;
   value: number;
   interest: number;
+  /** Taxa do cartão desta parcela (R$, descontada). */
+  cardFee: number;
 }
 
 /** Soma `months` meses a uma data YYYY-MM-DD, mantendo o dia (ou o último dia do mês, se ele não existir). */
@@ -27,16 +29,21 @@ function splitCents(total: number, count: number): number[] {
   return Array.from({ length: count }, (_, index) => (base + (index === 0 ? cents - base * count : 0)) / 100);
 }
 
-/** Divide `value` (principal) e `interest` (juros totais) em `count` parcelas mensais a partir de `firstDate`. */
-export function splitInstallments(value: number, interest: number, count: number, firstDate: string): InstallmentPart[] {
+/**
+ * Divide `value` (principal), `interest` (juros totais) e `cardFee` (taxa total do cartão)
+ * em `count` parcelas mensais a partir de `firstDate`.
+ */
+export function splitInstallments(value: number, interest: number, count: number, firstDate: string, cardFee = 0): InstallmentPart[] {
   const n = Math.min(60, Math.max(1, Math.floor(count)));
   const values = splitCents(Math.max(0, value), n);
   const interests = splitCents(Math.max(0, interest), n);
+  const fees = splitCents(Math.max(0, cardFee), n);
   return values.map((part, index) => ({
     number: index + 1,
     date: addMonths(firstDate, index),
     value: part,
     interest: interests[index],
+    cardFee: fees[index],
   }));
 }
 

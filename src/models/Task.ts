@@ -12,6 +12,16 @@ export interface ITaskComment {
   at: Date;
 }
 
+/** Etapa (checklist) de uma demanda: marcar não conclui a demanda. */
+export interface ITaskStep {
+  _id: Types.ObjectId;
+  text: string;
+  done: boolean;
+  doneAt?: Date;
+  doneBy?: Types.ObjectId;
+  doneByName?: string;
+}
+
 /**
  * Atividade/compromisso: aparece no checklist e, com data, na Agenda.
  * Pode estar ligado a uma negociação.
@@ -23,6 +33,8 @@ export interface ITask extends Document {
   /** Membros mencionados na atividade: também a enxergam nas próprias listas. */
   assigneeIds: Types.ObjectId[];
   comments: Types.DocumentArray<ITaskComment & Types.Subdocument>;
+  /** Etapas da demanda (checklist). */
+  steps: Types.DocumentArray<ITaskStep & Types.Subdocument>;
   title: string;
   /** Tipo (lista de opções `taskType`: reunião, ligação, e-mail, follow-up ou personalizado). */
   type: string;
@@ -66,11 +78,20 @@ const CommentSchema = new Schema<ITaskComment>({
   at: { type: Date, default: () => new Date() },
 });
 
+const StepSchema = new Schema<ITaskStep>({
+  text: { type: String, required: true, trim: true, maxlength: 300 },
+  done: { type: Boolean, default: false },
+  doneAt: { type: Date },
+  doneBy: { type: Schema.Types.ObjectId, ref: "User" },
+  doneByName: { type: String, trim: true, default: "" },
+});
+
 const TaskSchema = new Schema<ITask>(
   {
     ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     assigneeIds: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
     comments: { type: [CommentSchema], default: [] },
+    steps: { type: [StepSchema], default: [] },
     title: { type: String, required: true, trim: true },
     type: { type: String, trim: true, default: "" },
     dueDate: { type: String, trim: true, default: "", match: /^(\d{4}-\d{2}-\d{2})?$/ },

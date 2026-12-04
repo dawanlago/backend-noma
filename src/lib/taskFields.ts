@@ -20,6 +20,19 @@ export interface DemandAttachment {
   url: string;
 }
 
+export const MAX_STEPS = 100;
+export const MAX_STEP_TEXT = 300;
+
+/** Etapa da demanda (checklist dentro do cartão). */
+export interface DemandStep {
+  _id?: string;
+  text: string;
+  done: boolean;
+  doneAt?: Date;
+  doneBy?: unknown;
+  doneByName?: string;
+}
+
 export interface DemandFields {
   deliveryType: string;
   format: string;
@@ -29,6 +42,7 @@ export interface DemandFields {
   customFields: DemandCustomField[];
   attachments: DemandAttachment[];
   useStandardCard: boolean;
+  steps: DemandStep[];
 }
 
 function text(value: unknown, max = MAX_TEXT) {
@@ -70,6 +84,81 @@ export function sanitizeAttachments(value: unknown): DemandAttachment[] {
     .slice(0, MAX_ATTACHMENTS);
 }
 
+/** Texto de uma etapa (obrigatório, até 300 caracteres). */
+export function stepText(value: unknown): string {
+  return text(value, MAX_STEP_TEXT);
+}
+
+interface StoredStep {
+  _id?: unknown;
+  done?: boolean;
+  doneAt?: Date;
+  doneBy?: unknown;
+  doneByName?: string;
+}
+
+/**
+ * Lista de etapas enviada inteira (ex.: ao criar a demanda). Mantém o _id das etapas
+ * existentes e, para as que continuam concluídas, quem e quando concluiu.
+ */
+export function sanitizeSteps(value: unknown, previous: StoredStep[] = [], now = new Date()): DemandStep[] {
+  if (!Array.isArray(value)) return [];
+  const before = new Map(previous.filter((step) => step._id).map((step) => [String(step._id), step]));
+  return value
+    .map((item) => (typeof item === "string" ? { text: item } : item))
+    .filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
+    .map((item) => {
+      const id = typeof item._id === "string" && /^[a-f0-9]{24}$/i.test(item._id) ? item._id : undefined;
+      const done = item.done === true;
+      const step: DemandStep = { text: stepText(item.text), done };
+      if (id) step._id = id;
+      const old = id ? before.get(id) : undefined;
+      if (done) {
+        step.doneAt = old?.done && old.doneAt ? old.doneAt : now;
+        if (old?.done && old.doneBy) {
+          step.doneBy = old.doneBy;
+          step.doneByName = old.doneByName || "";
+        }
+      }
+      return step;
+    })
+    .filter((step) => step.text)
+    .slice(0, MAX_STEPS);
+}
+
+/**
+ * Altera uma etapa (PATCH): marcar grava quando e quem; desmarcar limpa. Devolve um erro
+ * de validação ou "" quando deu certo.
+ */
+export function applyStepChange(
+  step: StoredStep & { text: string; done: boolean },
+  body: Record<string, unknown>,
+  actor: { _id: unknown; name?: string },
+  now = new Date(),
+): string {
+  if (body.text !== undefined) {
+    const value = stepText(body.text);
+    if (!value) return "Escreva a etapa.";
+    step.text = value;
+  }
+  if (body.done !== undefined) {
+    if (typeof body.done !== "boolean") return "Valor inválido para concluída.";
+    if (body.done !== step.done) {
+      step.done = body.done;
+      step.doneAt = body.done ? now : undefined;
+      step.doneBy = body.done ? actor._id : undefined;
+      step.doneByName = body.done ? actor.name || "" : "";
+    }
+  }
+  return "";
+}
+
+/** "N de M" etapas concluídas. */
+export function stepsProgress(steps: { done?: boolean }[] | undefined) {
+  const list = steps || [];
+  return { done: list.filter((step) => step.done).length, total: list.length };
+}
+
 /** Só os campos de demanda presentes no corpo, já validados. */
 export function pickDemandFields(body: Record<string, unknown>): Partial<DemandFields> {
   const out: Partial<DemandFields> = {};
@@ -81,11 +170,16 @@ export function pickDemandFields(body: Record<string, unknown>): Partial<DemandF
   if (body.customFields !== undefined) out.customFields = sanitizeCustomFields(body.customFields);
   if (body.attachments !== undefined) out.attachments = sanitizeAttachments(body.attachments);
   if (typeof body.useStandardCard === "boolean") out.useStandardCard = body.useStandardCard;
+  if (Array.isArray(body.steps)) out.steps = sanitizeSteps(body.steps);
   return out;
 }
 
 /** Aplica os campos de demanda validados na atividade. */
-export function applyDemandFields(task: { set: (values: Record<string, unknown>) => unknown }, body: Record<string, unknown>) {
+export function applyDemandFields(
+  task: { set: (values: Record<string, unknown>) => unknown; steps?: StoredStep[] },
+  body: Record<string, unknown>,
+) {
   const fields = pickDemandFields(body);
+  if (fields.steps) fields.steps = sanitizeSteps(body.steps, task.steps || []);
   if (Object.keys(fields).length) task.set(fields);
 }
