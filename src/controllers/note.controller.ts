@@ -19,7 +19,21 @@ import {
   sanitizeReview,
   startOfTodayBR,
 } from "../lib/noteSpaces";
-import { accessibleTaskIds, findTaskForNote, historyFilter, mentionView, mentionedTaskIds, syncChecklistWithSteps, type MentionView } from "../lib/noteMentions";
+import {
+  accessibleLeadIds,
+  accessibleTaskIds,
+  findTaskForNote,
+  historyFilter,
+  leadMentions,
+  mentionView,
+  mentionedLeadIds,
+  mentionedTaskIds,
+  searchOpenLeads,
+  syncChecklistWithSteps,
+  type MentionView,
+} from "../lib/noteMentions";
+import { diffSteps, hasStepChanges, planStepSync, type SyncChecklistItem } from "../lib/noteStepSync";
+import { MAX_STEPS, applyStepChange } from "../lib/taskFields";
 
 /*
  * Notas e pareceres. Cada nota é de quem escreveu; pode ficar num espaço (grupo de pessoas) e,
@@ -32,11 +46,16 @@ type ShareLike = { userId: unknown; permission?: string };
 
 const permissionOf = (value: unknown) => (value === "edit" ? "edit" : "view");
 
-type LinksLike = { projectId?: unknown; contactId?: unknown; taskId?: unknown; leadId?: unknown; taskIds?: unknown[] };
+type LinksLike = { projectId?: unknown; contactId?: unknown; taskId?: unknown; leadId?: unknown; taskIds?: unknown[]; leadIds?: unknown[] };
 
 /** Demandas vinculadas ou mencionadas nas notas. */
 const taskIdsOf = (notes: { links?: LinksLike }[]) => [
   ...new Set(notes.flatMap((note) => [note.links?.taskId, ...(note.links?.taskIds || [])]).filter(Boolean).map(String)),
+];
+
+/** Negociações vinculadas ou mencionadas nas notas. */
+const leadIdsOf = (notes: { links?: LinksLike }[]) => [
+  ...new Set(notes.flatMap((note) => [note.links?.leadId, ...(note.links?.leadIds || [])]).filter(Boolean).map(String)),
 ];
 
 /** Nomes dos registros vinculados (projeto, contato, atividade, lead) para exibir sem outra consulta. */
@@ -46,7 +65,7 @@ async function linkNames(notes: { links?: LinksLike }[]) {
     collect("projectId").length ? Project.find({ _id: { $in: collect("projectId") } }).select("name").lean() : [],
     collect("contactId").length ? Contact.find({ _id: { $in: collect("contactId") } }).select("name").lean() : [],
     taskIdsOf(notes).length ? Task.find({ _id: { $in: taskIdsOf(notes) } }).select("title").lean() : [],
-    collect("leadId").length ? Lead.find({ _id: { $in: collect("leadId") } }).select("name").lean() : [],
+    leadIdsOf(notes).length ? Lead.find({ _id: { $in: leadIdsOf(notes) } }).select("name").lean() : [],
   ]);
   const map = new Map<string, string>();
   for (const item of [...projects, ...contacts, ...leads] as { _id: unknown; name?: string }[]) map.set(String(item._id), item.name || "");
@@ -68,6 +87,7 @@ export async function withNames<T extends { ownerId: unknown; shares?: ShareLike
     ownerAvatar: avatars.get(String(note.ownerId)) || "",
     linkNames: {
       tasks: mentionedTaskIds(note.links).map((id) => ({ _id: id, title: links.get(id) || "" })),
+      leads: mentionedLeadIds(note.links).map((id) => ({ _id: id, name: links.get(id) || "" })),
       project: linkName(note.links?.projectId),
       contact: linkName(note.links?.contactId),
       task: linkName(note.links?.taskId),
@@ -100,7 +120,8 @@ async function withMentions<T extends { links?: LinksLike; checklist?: { done: b
       if (other) mentions.push(mentionView(other as never, false));
     }
   });
-  return { ...note, checklist: syncChecklistWithSteps(note.checklist || [], mentions), mentions };
+  const leads = await leadMentions(req, mentionedLeadIds(note.links));
+  return { ...note, checklist: syncChecklistWithSteps(note.checklist || [], mentions), mentions, leadMentions: leads };
 }
 
 /** Uma nota pronta para a tela de detalhe (nomes + demandas mencionadas). */
@@ -207,6 +228,9 @@ export async function listNotes(req: Request, res: Response, next: NextFunction)
     // O filtro de visibilidade é um $or: junta com os demais por $and para não sobrescrever.
     const { $and: extra = [], ...rest } = listFilters(req.query) as Record<string, unknown> & { $and?: Record<string, unknown>[] };
     const visible = await visibleTo(req);
+    // ?before=<data ISO> pagina o mural ("Carregar mais"): só as criadas antes da última exibida.
+    const before = typeof req.query.before === "string" ? new Date(req.query.before) : null;
+    if (before && !Number.isNaN(before.getTime())) extra.push({ createdAt: { $lt: before } });
     let query = Note.find({ ...rest, $and: [visible, ...extra] })
       .sort(recent ? { createdAt: -1 } : { order: 1, updatedAt: -1 });
     if (recent) query = query.select("-demands");
@@ -268,6 +292,8 @@ export async function createNote(req: Request, res: Response, next: NextFunction
     const kind = req.body.kind === "parecer" ? "parecer" : "nota";
     const links = sanitizeLinks(req.body.links);
     if (links.taskIds) links.taskIds = await accessibleTaskIds(req, links.taskIds);
+    if (links.leadIds) links.leadIds = await accessibleLeadIds(req, links.leadIds);
+    const syncSteps = req.body.syncSteps !== false;
     const doc = await Note.create({
       ownerId: req.user!._id,
       groupId,
@@ -275,6 +301,7 @@ export async function createNote(req: Request, res: Response, next: NextFunction
       spaceId,
       shared: Boolean(spaceId) && req.body.shared === true,
       checklist: sanitizeChecklist(req.body.checklist),
+      syncSteps,
       review: sanitizeReview(req.body.review),
       links,
       attachments: sanitizeAttachments(req.body.attachments),
@@ -282,7 +309,15 @@ export async function createNote(req: Request, res: Response, next: NextFunction
       content: String(req.body.content || ""),
       order: -Date.now(),
     });
-    res.status(201).json({ data: await presentOne(req, doc.toJSON()) });
+    const stepSync = await syncNoteSteps(req, {
+      before: [],
+      after: doc.kind === "parecer" ? (doc.checklist as SyncChecklistItem[]) : [],
+      beforeTaskIds: [],
+      afterTaskIds: mentionedTaskIds(doc.links as LinksLike),
+      wasEnabled: syncSteps,
+      enabled: syncSteps,
+    });
+    res.status(201).json({ data: { ...(await presentOne(req, doc.toJSON())), stepSync } });
   } catch (error) {
     next(error);
   }
@@ -311,11 +346,13 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
     const textChanged = Object.keys(set).length > 0;
     if (body.kind === "nota" || body.kind === "parecer") set.kind = body.kind;
     if (body.checklist !== undefined) set.checklist = sanitizeChecklist(body.checklist);
+    if (typeof body.syncSteps === "boolean") set.syncSteps = body.syncSteps;
     if (body.review !== undefined) set.review = sanitizeReview(body.review);
     if (body.links !== undefined) {
       const links = sanitizeLinks(body.links);
       // Só entra demanda que a pessoa acessa; as que já estavam (mencionadas por outra pessoa) ficam.
       if (links.taskIds) links.taskIds = await accessibleTaskIds(req, links.taskIds, mentionedTaskIds(doc.links as LinksLike));
+      if (links.leadIds) links.leadIds = await accessibleLeadIds(req, links.leadIds, mentionedLeadIds(doc.links as LinksLike));
       set.links = links;
     }
     if (body.attachments !== undefined) set.attachments = sanitizeAttachments(body.attachments);
@@ -361,7 +398,65 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
       res.status(409).json({ error: "Esta nota foi alterada por outra pessoa — recarregue.", data });
       return;
     }
-    res.json({ data: await presentOne(req, saved) });
+    // Checklist, menções ou interruptor mudaram: leva as marcações para as etapas das demandas.
+    let stepSync: StepSyncReport | undefined;
+    if ("checklist" in set || "links" in set || "syncSteps" in set || "kind" in set) {
+      const isParecer = (k: unknown) => k === "parecer";
+      stepSync = await syncNoteSteps(req, {
+        before: isParecer(doc.kind) ? ((doc.checklist || []) as SyncChecklistItem[]) : [],
+        after: isParecer(saved.kind) ? ((saved.checklist || []) as SyncChecklistItem[]) : [],
+        beforeTaskIds: mentionedTaskIds(doc.links as LinksLike),
+        afterTaskIds: mentionedTaskIds(saved.links as LinksLike),
+        wasEnabled: doc.syncSteps !== false,
+        enabled: saved.syncSteps !== false,
+      });
+    }
+    res.json({ data: { ...(await presentOne(req, saved)), ...(stepSync ? { stepSync } : {}) } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+interface StepSyncReport {
+  /** Demandas em que alguma etapa foi marcada, desmarcada ou criada. */
+  updated: { _id: string; title: string; changed: number; created: number }[];
+  /** Demandas mencionadas que a pessoa não pode alterar (ficaram como estavam). */
+  skipped: { _id: string; title: string }[];
+}
+
+/**
+ * Aplica o checklist do parecer nas etapas das demandas mencionadas (ver lib/noteStepSync).
+ * Usa a mesma checagem de acesso das rotas de etapas (findAccessibleTask): quem não acessa a
+ * demanda é pulado sem erro e aparece em `skipped`.
+ */
+async function syncNoteSteps(req: Request, input: Parameters<typeof planStepSync>[0]): Promise<StepSyncReport> {
+  const report: StepSyncReport = { updated: [], skipped: [] };
+  const plan = planStepSync(input);
+  const actor = { _id: req.user!._id, name: req.user!.name };
+  for (const [taskId, ops] of plan) {
+    const task = await findTaskForNote(req, taskId);
+    if (!task) {
+      const other = await Task.findById(taskId).select("title").lean();
+      if (other) report.skipped.push({ _id: taskId, title: other.title || "" });
+      continue;
+    }
+    const diff = diffSteps(task.steps.map((step) => ({ text: step.text, done: step.done })), ops, MAX_STEPS);
+    if (!hasStepChanges(diff)) continue;
+    for (const update of diff.updates) applyStepChange(task.steps[update.index], { done: update.done }, actor);
+    for (const create of diff.creates) {
+      task.steps.push({ text: create.text, done: false });
+      if (create.done) applyStepChange(task.steps[task.steps.length - 1], { done: true }, actor);
+    }
+    await task.save();
+    report.updated.push({ _id: taskId, title: task.title, changed: diff.updates.length, created: diff.creates.length });
+  }
+  return report;
+}
+
+/** GET /notes/leads?q= — negociações em aberto para mencionar (alcance do CRM da pessoa). */
+export async function searchNoteLeads(req: Request, res: Response, next: NextFunction) {
+  try {
+    res.json({ data: await searchOpenLeads(req, String(req.query.q || "")) });
   } catch (error) {
     next(error);
   }

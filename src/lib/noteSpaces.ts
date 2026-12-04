@@ -91,11 +91,13 @@ export const MAX_MENTIONED_TASKS = 20;
 
 export function sanitizeLinks(value: unknown) {
   const raw = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
-  const links: Partial<Record<(typeof LINK_KEYS)[number], Types.ObjectId>> & { taskIds?: Types.ObjectId[] } = {};
+  const links: Partial<Record<(typeof LINK_KEYS)[number], Types.ObjectId>> & { taskIds?: Types.ObjectId[]; leadIds?: Types.ObjectId[] } = {};
   for (const key of LINK_KEYS) if (isValidObjectId(raw[key])) links[key] = new Types.ObjectId(String(raw[key]));
-  if (Array.isArray(raw.taskIds)) {
-    const ids = [...new Set(raw.taskIds.filter((id) => typeof id === "string" && isValidObjectId(id)).map(String))];
-    if (ids.length) links.taskIds = ids.slice(0, MAX_MENTIONED_TASKS).map((id) => new Types.ObjectId(id));
+  for (const key of ["taskIds", "leadIds"] as const) {
+    const list = raw[key];
+    if (!Array.isArray(list)) continue;
+    const ids = [...new Set(list.filter((id) => typeof id === "string" && isValidObjectId(id)).map(String))];
+    if (ids.length) links[key] = ids.slice(0, MAX_MENTIONED_TASKS).map((id) => new Types.ObjectId(id));
   }
   return links;
 }

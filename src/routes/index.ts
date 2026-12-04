@@ -80,6 +80,7 @@ import {
   listNotes,
   listTodayNotes,
   moveNote,
+  searchNoteLeads,
   shareNote,
   unshareNote,
   updateGroup,
@@ -365,6 +366,7 @@ const notesAccess = requireModule("anotacoes");
 router.get("/notes", notesAccess, listNotes);
 router.post("/notes", notesAccess, createNote);
 router.get("/notes/today", notesAccess, listTodayNotes);
+router.get("/notes/leads", notesAccess, searchNoteLeads);
 router.patch("/notes/:id", notesAccess, updateNote);
 router.delete("/notes/:id", notesAccess, deleteNote);
 router.put("/notes/:id/group", notesAccess, moveNote);

@@ -131,13 +131,34 @@ export async function applyBody(req: Request, project: IProject, body: Record<st
 
 /** Contagem de tarefas por projeto e etapa, num único aggregate. */
 async function taskCounts(projectIds: Types.ObjectId[]) {
-  const rows = await Task.aggregate<{ _id: { projectId: Types.ObjectId; phaseId?: Types.ObjectId }; total: number; done: number }>([
+  const rows = await Task.aggregate<{ _id: { projectId: Types.ObjectId; phaseId?: Types.ObjectId }; total: number; done: number; progress: number }>([
     { $match: { projectId: { $in: projectIds } } },
     {
       $group: {
         _id: { projectId: "$projectId", phaseId: "$phaseId" },
         total: { $sum: 1 },
         done: { $sum: { $cond: ["$done", 1, 0] } },
+        // Demanda concluída vale 1; em aberto vale a fração de etapas marcadas.
+        progress: {
+          $sum: {
+            $cond: [
+              "$done",
+              1,
+              {
+                $let: {
+                  vars: { steps: { $ifNull: ["$steps", []] } },
+                  in: {
+                    $cond: [
+                      { $gt: [{ $size: "$$steps" }, 0] },
+                      { $divide: [{ $size: { $filter: { input: "$$steps", as: "step", cond: { $eq: ["$$step.done", true] } } } }, { $size: "$$steps" }] },
+                      0,
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        },
       },
     },
   ]);
@@ -145,7 +166,7 @@ async function taskCounts(projectIds: Types.ObjectId[]) {
   for (const row of rows) {
     const key = String(row._id.projectId);
     const counts = byProject.get(key) || new Map();
-    counts.set(row._id.phaseId ? String(row._id.phaseId) : "", { total: row.total, done: row.done });
+    counts.set(row._id.phaseId ? String(row._id.phaseId) : "", { total: row.total, done: row.done, progress: row.progress });
     byProject.set(key, counts);
   }
   return byProject;

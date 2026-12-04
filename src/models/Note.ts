@@ -48,6 +48,8 @@ export interface INoteLinks {
   leadId?: Types.ObjectId;
   /** Demandas em aberto mencionadas no parecer (o `taskId` acima continua por compatibilidade). */
   taskIds?: Types.ObjectId[];
+  /** Negociações (CRM) mencionadas na nota/parecer do espaço Comercial. */
+  leadIds?: Types.ObjectId[];
 }
 
 export interface INoteAttachment {
@@ -73,6 +75,8 @@ export interface INote extends Document {
   /** Compartilhada com os membros do espaço. */
   shared: boolean;
   checklist: INoteChecklistItem[];
+  /** Marcar um item do checklist marca a etapa de mesmo texto nas demandas mencionadas (padrão: ligado). */
+  syncSteps: boolean;
   review: INoteReview;
   links: INoteLinks;
   attachments: INoteAttachment[];
@@ -112,6 +116,7 @@ const NoteSchema = new Schema<INote>(
       ],
       default: [],
     },
+    syncSteps: { type: Boolean, default: true },
     review: {
       result: { type: String, default: "" },
       steps: { type: String, default: "" },
@@ -123,6 +128,7 @@ const NoteSchema = new Schema<INote>(
       taskId: { type: Schema.Types.ObjectId, ref: "Task" },
       leadId: { type: Schema.Types.ObjectId, ref: "Lead" },
       taskIds: { type: [{ type: Schema.Types.ObjectId, ref: "Task" }], default: undefined },
+      leadIds: { type: [{ type: Schema.Types.ObjectId, ref: "Lead" }], default: undefined },
     },
     attachments: {
       type: [new Schema<INoteAttachment>({ name: { type: String, trim: true, default: "" }, url: { type: String, trim: true, default: "" } }, { _id: false })],
@@ -173,6 +179,7 @@ NoteSchema.index({ "shares.userId": 1 });
 NoteSchema.index({ spaceId: 1, shared: 1, createdAt: -1 });
 NoteSchema.index({ kind: 1, createdAt: -1 });
 NoteSchema.index({ "links.taskIds": 1 });
+NoteSchema.index({ "links.leadIds": 1 });
 
 NoteSchema.plugin(tenantPlugin);
 

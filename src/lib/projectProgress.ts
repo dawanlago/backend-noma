@@ -1,7 +1,8 @@
 /**
  * Progresso dos projetos.
  *
- * - Micro (etapa): tarefas concluídas ÷ tarefas da etapa. Etapa sem tarefas usa o % manual
+ * - Micro (etapa): soma do andamento das tarefas ÷ tarefas da etapa. Tarefa concluída vale 1;
+ *   em aberto vale a fração das suas etapas (checklist) marcadas. Etapa sem tarefas usa o % manual
  *   informado na própria etapa (0 a 100).
  * - Macro (projeto): média das etapas ponderada pelo peso de cada uma. Peso 0 (ou negativo)
  *   tira a etapa da conta; se todas estiverem com peso 0, as etapas valem igual.
@@ -18,6 +19,7 @@ export interface ProgressPhase {
 export interface ProgressTask {
   phaseId?: unknown;
   done: boolean;
+  steps?: { done?: boolean }[];
 }
 
 export interface PhaseProgress {
@@ -39,7 +41,14 @@ export interface ProjectProgress {
 }
 
 /** Contagem de tarefas por etapa (chave "" = sem etapa). */
-export type TaskCounts = Map<string, { total: number; done: number }>;
+export type TaskCounts = Map<string, { total: number; done: number; progress?: number }>;
+
+/** Andamento de uma tarefa: 1 se concluída; senão a fração das etapas marcadas. */
+export function taskFraction(task: ProgressTask): number {
+  if (task.done) return 1;
+  const steps = task.steps || [];
+  return steps.length ? steps.filter((step) => step.done).length / steps.length : 0;
+}
 
 export function clampPercent(value: unknown): number {
   const number = Number(value);
@@ -51,9 +60,10 @@ export function countTasks(tasks: ProgressTask[]): TaskCounts {
   const counts: TaskCounts = new Map();
   for (const task of tasks) {
     const key = task.phaseId ? String(task.phaseId) : "";
-    const entry = counts.get(key) || { total: 0, done: 0 };
+    const entry = counts.get(key) || { total: 0, done: 0, progress: 0 };
     entry.total += 1;
     if (task.done) entry.done += 1;
+    entry.progress = (entry.progress || 0) + taskFraction(task);
     counts.set(key, entry);
   }
   return counts;
@@ -63,7 +73,7 @@ export function countTasks(tasks: ProgressTask[]): TaskCounts {
 function exactPhasePercent(phase: ProgressPhase, counts: TaskCounts) {
   const entry = counts.get(String(phase._id));
   if (!entry || !entry.total) return { total: 0, done: 0, exact: clampPercent(phase.manualProgress), manual: true };
-  return { total: entry.total, done: entry.done, exact: (entry.done / entry.total) * 100, manual: false };
+  return { total: entry.total, done: entry.done, exact: ((entry.progress ?? entry.done) / entry.total) * 100, manual: false };
 }
 
 /** Progresso a partir das contagens já agregadas (a listagem usa um aggregate no banco). */
@@ -71,11 +81,13 @@ export function progressFromCounts(phases: ProgressPhase[], counts: TaskCounts, 
   const phaseIds = new Set(phases.map((phase) => String(phase._id)));
   let tasksTotal = 0;
   let tasksDone = 0;
+  let tasksProgress = 0;
   for (const [key, entry] of counts) {
     // Com etapas, tarefas sem etapa (ou de etapa removida) não entram na conta.
     if (phases.length && !phaseIds.has(key)) continue;
     tasksTotal += entry.total;
     tasksDone += entry.done;
+    tasksProgress += entry.progress ?? entry.done;
   }
 
   const details = phases.map((phase) => ({ phase, ...exactPhasePercent(phase, counts) }));
@@ -89,7 +101,7 @@ export function progressFromCounts(phases: ProgressPhase[], counts: TaskCounts, 
       exact = details.reduce((sum, item) => sum + item.exact, 0) / details.length;
     }
   } else {
-    exact = tasksTotal ? (tasksDone / tasksTotal) * 100 : 0;
+    exact = tasksTotal ? (tasksProgress / tasksTotal) * 100 : 0;
   }
 
   return {

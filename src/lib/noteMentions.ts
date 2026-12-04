@@ -1,5 +1,8 @@
 import type { Request } from "express";
 import { Types, isValidObjectId } from "mongoose";
+import Funnel from "../models/Funnel";
+import Lead from "../models/Lead";
+import { recordScope } from "./ownership";
 import { findAccessibleTask } from "./taskAccess";
 
 /*
@@ -102,10 +105,13 @@ export function historyFilter(query: Record<string, unknown>) {
   const from = brDayBoundary(String(query.from || ""));
   const to = brDayBoundary(String(query.to || ""), true);
   if (from || to) and.push({ createdAt: { ...(from ? { $gte: from } : {}), ...(to ? { $lt: to } : {}) } });
-  for (const key of ["projectId", "contactId", "leadId"] as const) {
+  for (const key of ["projectId", "contactId"] as const) {
     const id = oid(query[key]);
     if (id) and.push({ [`links.${key}`]: id });
   }
+  // Negociação: vinculada ou mencionada.
+  const leadId = oid(query.leadId);
+  if (leadId) and.push({ $or: [{ "links.leadId": leadId }, { "links.leadIds": leadId }] });
   const taskId = oid(query.taskId);
   if (taskId) and.push({ $or: [{ "links.taskId": taskId }, { "links.taskIds": taskId }, { "checklist.taskId": taskId }] });
   if (query.checklist === "completo") and.push({ "checklist.0": { $exists: true } }, { checklist: { $not: { $elemMatch: { done: false } } } });
@@ -135,4 +141,105 @@ export async function accessibleTaskIds(req: Request, ids: Id[], keep: Id[] = []
     if (kept.has(String(id)) || (await findTaskForNote(req, id))) result.push(new Types.ObjectId(String(id)));
   }
   return result;
+}
+
+/* ---------- Negociações (CRM) mencionadas nas notas do espaço Comercial ---------- */
+
+export interface LeadMentionView {
+  _id: string;
+  name: string;
+  stageName: string;
+  status: string;
+  value: number;
+  /** Sem acesso à negociação: só o nome. */
+  accessible: boolean;
+}
+
+/** Ids das negociações mencionadas (sem repetir, só ids válidos). */
+export function mentionedLeadIds(links: { leadIds?: unknown[] } | undefined): string[] {
+  return [...new Set((links?.leadIds || []).map(String).filter((id) => isValidObjectId(id)))];
+}
+
+/**
+ * Escopo das negociações com o nível do módulo CRM (as rotas de notas usam o de "anotacoes").
+ * Sem acesso ao CRM: null.
+ */
+export function leadScopeForNote(req: Request): Record<string, unknown> | null {
+  const level = req.access?.levels?.crm;
+  if (!level || level === "none") return req.user?.isSuperAdmin ? {} : null;
+  const previous = req.scopeLevel;
+  req.scopeLevel = level;
+  try {
+    return recordScope(req);
+  } finally {
+    req.scopeLevel = previous;
+  }
+}
+
+/** Mantém só as negociações que a pessoa acessa (as que já estavam mencionadas ficam). */
+export async function accessibleLeadIds(req: Request, ids: Id[], keep: Id[] = []) {
+  const kept = new Set(keep.map(String));
+  const scope = leadScopeForNote(req);
+  const fresh = ids.map(String).filter((id) => !kept.has(id));
+  const allowed = scope && fresh.length ? await Lead.find({ _id: { $in: fresh }, ...scope }).select("_id").lean() : [];
+  const ok = new Set([...kept, ...allowed.map((lead) => String(lead._id))]);
+  return ids.map(String).filter((id) => ok.has(id)).map((id) => new Types.ObjectId(id));
+}
+
+interface LeadLike {
+  _id: unknown;
+  name?: string;
+  funnelId?: unknown;
+  stageId?: unknown;
+  status?: string;
+  value?: number;
+}
+
+/** Nome da etapa do funil de cada negociação. */
+async function stageNames(leads: LeadLike[]) {
+  const funnelIds = [...new Set(leads.map((lead) => String(lead.funnelId || "")).filter(Boolean))];
+  const funnels = funnelIds.length ? await Funnel.find({ _id: { $in: funnelIds } }).select("stages._id stages.name").lean() : [];
+  const names = new Map<string, string>();
+  for (const funnel of funnels) for (const stage of funnel.stages || []) names.set(String(stage._id), stage.name);
+  return names;
+}
+
+/** Como a negociação aparece na nota (com etapa e valor para quem acessa). */
+export function leadMentionView(lead: LeadLike, stageName: string, accessible: boolean): LeadMentionView {
+  return {
+    _id: String(lead._id),
+    name: lead.name || "Negociação",
+    stageName: accessible ? stageName : "",
+    status: accessible ? lead.status || "open" : "",
+    value: accessible ? Number(lead.value) || 0 : 0,
+    accessible,
+  };
+}
+
+/** Negociações mencionadas, na ordem da nota. */
+export async function leadMentions(req: Request, ids: string[]): Promise<LeadMentionView[]> {
+  if (!ids.length) return [];
+  const scope = leadScopeForNote(req);
+  const leads = await Lead.find({ _id: { $in: ids } }).select("name funnelId stageId status value ownerId").lean();
+  const allowed = scope ? new Set((await Lead.find({ _id: { $in: ids }, ...scope }).select("_id").lean()).map((lead) => String(lead._id))) : new Set<string>();
+  const stages = await stageNames(leads as LeadLike[]);
+  return ids
+    .map((id) => leads.find((lead) => String(lead._id) === id))
+    .filter(Boolean)
+    .map((lead) => leadMentionView(lead as LeadLike, stages.get(String(lead!.stageId)) || "", allowed.has(String(lead!._id))));
+}
+
+/** Busca de negociações em aberto para mencionar (GET /notes/leads?q=). */
+export async function searchOpenLeads(req: Request, q: string, limit = 20): Promise<LeadMentionView[]> {
+  const scope = leadScopeForNote(req);
+  if (!scope) return [];
+  const filter: Record<string, unknown> = { ...scope, status: "open" };
+  const text = q.trim().slice(0, 100);
+  if (text) {
+    const pattern = new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    filter.$or = [{ name: pattern }, { contactName: pattern }, { company: pattern }];
+  }
+  const leads = await Lead.find(filter).select("name funnelId stageId status value").sort({ updatedAt: -1 }).limit(limit).lean();
+  const stages = await stageNames(leads as LeadLike[]);
+  return leads.map((lead) => leadMentionView(lead as LeadLike, stages.get(String(lead.stageId)) || "", true));
 }

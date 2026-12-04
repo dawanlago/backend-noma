@@ -83,3 +83,15 @@ describe("projetos: progresso macro (projeto)", () => {
     expect(progressFromCounts(phases, countTasks(all))).toEqual(projectProgress(phases, all));
   });
 });
+
+describe("etapas das demandas no progresso", () => {
+  it("demanda em aberto conta a fração das etapas marcadas", () => {
+    const steps = [{ done: true }, { done: true }, { done: false }, { done: false }];
+    const result = projectProgress([{ _id: "a", weight: 1 }], [{ phaseId: "a", done: false, steps }, { phaseId: "a", done: true }]);
+    expect(result.phases[0].percent).toBe(75);
+    expect(result.phases[0].done).toBe(1);
+  });
+  it("demanda sem etapas e em aberto vale 0", () => {
+    expect(projectProgress([], [{ done: false, steps: [] }]).percent).toBe(0);
+  });
+});

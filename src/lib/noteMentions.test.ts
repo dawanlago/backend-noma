@@ -1,6 +1,7 @@
 import { Types } from "mongoose";
 import { describe, expect, it } from "vitest";
-import { brDayBoundary, canTickFromNote, historyFilter, mentionView, mentionedTaskIds, syncChecklistWithSteps } from "./noteMentions";
+import { brDayBoundary, canTickFromNote, historyFilter, leadMentionView, mentionView, mentionedLeadIds, mentionedTaskIds, syncChecklistWithSteps } from "./noteMentions";
+import { sanitizeLinks } from "./noteSpaces";
 import { MAX_MENTIONED_TASKS, sanitizeChecklist, sanitizeLinks } from "./noteSpaces";
 
 const taskId = new Types.ObjectId();
@@ -82,6 +83,11 @@ describe("filtros do histórico de pareceres", () => {
     ]);
   });
 
+  it("negociação: vinculada ou mencionada", () => {
+    const leadId = new Types.ObjectId();
+    expect(historyFilter({ leadId: String(leadId) })).toEqual([{ $or: [{ "links.leadId": leadId }, { "links.leadIds": leadId }] }]);
+  });
+
   it("ignora ids inválidos e operadores", () => {
     expect(historyFilter({ authorId: { $ne: null }, projectId: "x", from: "ontem" })).toEqual([]);
   });
@@ -98,5 +104,21 @@ describe("filtros do histórico de pareceres", () => {
     expect(historyFilter({ checklist: "completo" })).toEqual([{ "checklist.0": { $exists: true } }, { checklist: { $not: { $elemMatch: { done: false } } } }]);
     expect(historyFilter({ checklist: "incompleto" })).toEqual([{ checklist: { $elemMatch: { done: false } } }]);
     expect(historyFilter({ checklist: "outro" })).toEqual([]);
+  });
+});
+
+describe("negociações mencionadas", () => {
+  const leadId = new Types.ObjectId();
+
+  it("links.leadIds: só ids válidos, sem repetir", () => {
+    const links = sanitizeLinks({ leadIds: [String(leadId), String(leadId), "x", 3] });
+    expect(links.leadIds).toEqual([leadId]);
+    expect(mentionedLeadIds({ leadIds: [leadId, String(leadId), "nope"] })).toEqual([String(leadId)]);
+  });
+
+  it("quem não acessa a negociação vê só o nome", () => {
+    const lead = { _id: leadId, name: "Clínica Sol", status: "open", value: 12000 };
+    expect(leadMentionView(lead, "Proposta", true)).toEqual({ _id: String(leadId), name: "Clínica Sol", stageName: "Proposta", status: "open", value: 12000, accessible: true });
+    expect(leadMentionView(lead, "Proposta", false)).toEqual({ _id: String(leadId), name: "Clínica Sol", stageName: "", status: "", value: 0, accessible: false });
   });
 });
