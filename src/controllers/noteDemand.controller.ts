@@ -94,7 +94,7 @@ export async function noteDemandsAiAvailable(_req: Request, res: Response, next:
  */
 export async function extractNoteDemands(req: Request, res: Response, next: NextFunction) {
   try {
-    const note = await Note.findOne({ _id: req.params.id, ...visibleTo(req) }).lean();
+    const note = await Note.findOne({ _id: req.params.id, ...(await visibleTo(req)) }).lean();
     if (!note) {
       res.status(404).json({ error: "Anotação não encontrada." });
       return;
@@ -147,7 +147,7 @@ export async function extractNoteDemands(req: Request, res: Response, next: Next
  */
 export async function registerNoteDemand(req: Request, res: Response, next: NextFunction) {
   try {
-    const note = await Note.findOne({ _id: req.params.id, ...visibleTo(req) }).lean();
+    const note = await Note.findOne({ _id: req.params.id, ...(await visibleTo(req)) }).lean();
     const demand = note?.demands?.find((item) => String(item._id) === req.params.demandId);
     if (!note || !demand) {
       res.status(404).json({ error: "Demanda não encontrada." });
@@ -218,7 +218,7 @@ export async function registerNoteDemand(req: Request, res: Response, next: Next
 /** DELETE /notes/:id/demands/:demandId — tira da lista algo que não é demanda (não apaga atividade já criada). */
 export async function dismissNoteDemand(req: Request, res: Response, next: NextFunction) {
   try {
-    const note = await Note.findOne({ _id: req.params.id, ...visibleTo(req) }).select("_id").lean();
+    const note = await Note.findOne({ _id: req.params.id, ...(await visibleTo(req)) }).select("_id").lean();
     if (!note || !isValidObjectId(req.params.demandId)) {
       res.status(404).json({ error: "Demanda não encontrada." });
       return;

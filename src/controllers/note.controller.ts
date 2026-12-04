@@ -1,26 +1,69 @@
 import type { NextFunction, Request, Response } from "express";
 import { notify } from "../lib/notifications";
 import { isValidObjectId } from "mongoose";
+import Contact from "../models/Contact";
+import Lead from "../models/Lead";
 import Note from "../models/Note";
 import NoteGroup from "../models/NoteGroup";
+import NoteSpace from "../models/NoteSpace";
+import Project from "../models/Project";
+import Task from "../models/Task";
 import User from "../models/User";
+import {
+  canEditNote,
+  memberSpaceIds,
+  noteVisibilityFilter,
+  sanitizeAttachments,
+  sanitizeChecklist,
+  sanitizeLinks,
+  sanitizeReview,
+  startOfTodayBR,
+} from "../lib/noteSpaces";
 
 /*
- * Anotações livres: cada usuário tem as suas e pode compartilhar com quem é da empresa,
- * para visualizar ou editar. Excluir, mover de grupo e gerenciar o compartilhamento: só o dono.
+ * Notas e pareceres. Cada nota é de quem escreveu; pode ficar num espaço (grupo de pessoas) e,
+ * com o interruptor `shared` ligado, todos os membros do espaço a veem (só leitura).
+ * O compartilhamento individual antigo (visualizar/editar) continua valendo.
+ * Excluir, mover de grupo/espaço, ligar o compartilhamento e gerenciar quem vê: só o dono.
  */
 
 type ShareLike = { userId: unknown; permission?: string };
 
 const permissionOf = (value: unknown) => (value === "edit" ? "edit" : "view");
 
-export async function withNames<T extends { ownerId: unknown; shares?: ShareLike[] }>(notes: T[]) {
+type LinksLike = { projectId?: unknown; contactId?: unknown; taskId?: unknown; leadId?: unknown };
+
+/** Nomes dos registros vinculados (projeto, contato, atividade, lead) para exibir sem outra consulta. */
+async function linkNames(notes: { links?: LinksLike }[]) {
+  const collect = (key: keyof LinksLike) => [...new Set(notes.map((note) => note.links?.[key]).filter(Boolean).map(String))];
+  const [projects, contacts, tasks, leads] = await Promise.all([
+    collect("projectId").length ? Project.find({ _id: { $in: collect("projectId") } }).select("name").lean() : [],
+    collect("contactId").length ? Contact.find({ _id: { $in: collect("contactId") } }).select("name").lean() : [],
+    collect("taskId").length ? Task.find({ _id: { $in: collect("taskId") } }).select("title").lean() : [],
+    collect("leadId").length ? Lead.find({ _id: { $in: collect("leadId") } }).select("name").lean() : [],
+  ]);
+  const map = new Map<string, string>();
+  for (const item of [...projects, ...contacts, ...leads] as { _id: unknown; name?: string }[]) map.set(String(item._id), item.name || "");
+  for (const item of tasks as { _id: unknown; title?: string }[]) map.set(String(item._id), item.title || "");
+  return map;
+}
+
+export async function withNames<T extends { ownerId: unknown; shares?: ShareLike[]; links?: LinksLike }>(notes: T[]) {
   const ids = [...new Set(notes.flatMap((note) => [String(note.ownerId), ...(note.shares || []).map((share) => String(share.userId))]))];
-  const users = await User.find({ _id: { $in: ids } }).select("name").lean();
+  const [users, links] = await Promise.all([User.find({ _id: { $in: ids } }).select("name").lean(), linkNames(notes)]);
   const names = new Map(users.map((user) => [String(user._id), user.name]));
+  const linkName = (id: unknown) => (id ? links.get(String(id)) || "" : undefined);
   return notes.map((note) => ({
     ...note,
+    kind: (note as { kind?: string }).kind || "nota",
+    shared: Boolean((note as { shared?: boolean }).shared),
     ownerName: names.get(String(note.ownerId)) || "",
+    linkNames: {
+      project: linkName(note.links?.projectId),
+      contact: linkName(note.links?.contactId),
+      task: linkName(note.links?.taskId),
+      lead: linkName(note.links?.leadId),
+    },
     shares: (note.shares || []).map((share) => ({
       userId: String(share.userId),
       name: names.get(String(share.userId)) || "",
@@ -82,17 +125,78 @@ export async function deleteGroup(req: Request, res: Response, next: NextFunctio
   }
 }
 
-/** Minhas anotações e as compartilhadas comigo. */
+const isOrgAdmin = (req: Request) => req.access?.role === "admin";
+
+/**
+ * Filtro de quem enxerga a nota: quem escreveu, quem recebeu compartilhamento individual
+ * e, para as notas com `shared`, os membros do espaço (admins: todos os espaços).
+ */
+export async function visibleTo(req: Request) {
+  const userId = req.user!._id;
+  const spaces = isOrgAdmin(req) ? [] : await memberSpaceIds(userId);
+  return noteVisibilityFilter(userId, spaces, isOrgAdmin(req));
+}
+
+/** Filtros opcionais da listagem: ?spaceId= (ou "none"), ?kind=, ?q= (título e texto). */
+function listFilters(query: Request["query"]) {
+  const filter: Record<string, unknown> = {};
+  const spaceId = String(query.spaceId || "");
+  if (spaceId === "none") filter.spaceId = { $in: [null] };
+  else if (isValidObjectId(spaceId)) filter.spaceId = spaceId;
+  if (query.kind === "nota") filter.kind = { $in: ["nota", null] };
+  if (query.kind === "parecer") filter.kind = "parecer";
+  const q = String(query.q || "").trim().slice(0, 100);
+  if (q) {
+    const pattern = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    filter.$and = [{ $or: [{ title: pattern }, { content: pattern }] }];
+  }
+  return filter;
+}
+
+/** Minhas notas, as compartilhadas comigo e as dos meus espaços. */
 export async function listNotes(req: Request, res: Response, next: NextFunction) {
   try {
-    const userId = req.user!._id;
-    const notes = await Note.find({ $or: [{ ownerId: userId }, { "shares.userId": userId }] })
+    const notes = await Note.find({ ...(await visibleTo(req)), ...listFilters(req.query) })
       .sort({ order: 1, updatedAt: -1 })
       .lean();
     res.json({ data: await withNames(notes) });
   } catch (error) {
     next(error);
   }
+}
+
+/** GET /notes/today?spaceId= — notas criadas hoje (horário de Brasília) que a pessoa vê, mais novas primeiro. */
+export async function listTodayNotes(req: Request, res: Response, next: NextFunction) {
+  try {
+    const notes = await Note.find({ ...(await visibleTo(req)), ...listFilters({ spaceId: req.query.spaceId }), createdAt: { $gte: startOfTodayBR() } })
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
+    res.json({ data: await withNames(notes) });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function getNote(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!isValidObjectId(req.params.id)) return notFound(res);
+    const doc = await Note.findOne({ _id: req.params.id, ...(await visibleTo(req)) }).lean();
+    if (!doc) return notFound(res);
+    const [data] = await withNames([doc]);
+    res.json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Espaço válido para a pessoa colocar uma nota: membro dele (ou admin). Vazio = sem espaço. */
+async function allowedSpaceId(req: Request, value: unknown) {
+  if (!value || !isValidObjectId(value)) return undefined;
+  const filter: Record<string, unknown> = { _id: value };
+  if (!isOrgAdmin(req)) filter.memberIds = req.user!._id;
+  const space = await NoteSpace.exists(filter);
+  return space ? space._id : null;
 }
 
 async function ownedGroupId(req: Request, value: unknown) {
@@ -104,10 +208,23 @@ async function ownedGroupId(req: Request, value: unknown) {
 export async function createNote(req: Request, res: Response, next: NextFunction) {
   try {
     const groupId = await ownedGroupId(req, req.body.groupId);
+    const spaceId = await allowedSpaceId(req, req.body.spaceId);
+    if (spaceId === null) {
+      res.status(400).json({ error: "Você não participa deste espaço." });
+      return;
+    }
+    const kind = req.body.kind === "parecer" ? "parecer" : "nota";
     const doc = await Note.create({
       ownerId: req.user!._id,
       groupId,
-      title: String(req.body.title || "Nova anotação").trim() || "Nova anotação",
+      kind,
+      spaceId,
+      shared: Boolean(spaceId) && req.body.shared === true,
+      checklist: sanitizeChecklist(req.body.checklist),
+      review: sanitizeReview(req.body.review),
+      links: sanitizeLinks(req.body.links),
+      attachments: sanitizeAttachments(req.body.attachments),
+      title: String(req.body.title || (kind === "parecer" ? "Novo parecer" : "Nova anotação")).trim() || "Sem título",
       content: String(req.body.content || ""),
       order: -Date.now(),
     });
@@ -118,42 +235,69 @@ export async function createNote(req: Request, res: Response, next: NextFunction
   }
 }
 
-/** Filtro de quem enxerga a anotação: o dono ou alguém com quem ela foi compartilhada. */
-export function visibleTo(req: Request) {
-  const userId = req.user!._id;
-  return { $or: [{ ownerId: userId }, { "shares.userId": userId }] };
-}
-
 /**
- * PATCH /notes/:id { title?, content?, rev? } — dono ou compartilhada com "edit".
- * Com `rev` (a revisão que o editor abriu), recusa com 409 se outra pessoa salvou antes.
+ * PATCH /notes/:id { title?, content?, rev?, kind?, checklist?, review?, links?, attachments?, spaceId?, shared? }
+ * Texto e classificação: dono ou compartilhada com "edit". Espaço e interruptor de compartilhar: só o dono.
+ * Com `rev` (a revisão que o editor abriu), recusa com 409 se outra pessoa salvou o texto antes.
  */
 export async function updateNote(req: Request, res: Response, next: NextFunction) {
   try {
     const userId = String(req.user!._id);
-    const doc = await Note.findOne({ _id: req.params.id, ...visibleTo(req) }).lean();
+    if (!isValidObjectId(req.params.id)) return notFound(res);
+    const doc = await Note.findOne({ _id: req.params.id, ...(await visibleTo(req)) }).lean();
     if (!doc) return notFound(res);
     const isOwner = String(doc.ownerId) === userId;
-    const share = doc.shares.find((item) => String(item.userId) === userId);
-    if (!isOwner && permissionOf(share?.permission) !== "edit") {
+    if (!canEditNote(doc, userId)) {
       res.status(403).json({ error: "Você só pode visualizar esta anotação." });
       return;
     }
-    const set: Record<string, string> = {};
-    if (typeof req.body.title === "string") set.title = req.body.title.trim() || "Sem título";
-    if (typeof req.body.content === "string") set.content = req.body.content;
-    if (!Object.keys(set).length) {
+    const body = req.body || {};
+    const set: Record<string, unknown> = {};
+    if (typeof body.title === "string") set.title = body.title.trim() || "Sem título";
+    if (typeof body.content === "string") set.content = body.content;
+    const textChanged = Object.keys(set).length > 0;
+    if (body.kind === "nota" || body.kind === "parecer") set.kind = body.kind;
+    if (body.checklist !== undefined) set.checklist = sanitizeChecklist(body.checklist);
+    if (body.review !== undefined) set.review = sanitizeReview(body.review);
+    if (body.links !== undefined) set.links = sanitizeLinks(body.links);
+    if (body.attachments !== undefined) set.attachments = sanitizeAttachments(body.attachments);
+    const unset: Record<string, 1> = {};
+    if (body.spaceId !== undefined || body.shared !== undefined) {
+      if (!isOwner) {
+        res.status(403).json({ error: "Só quem escreveu a nota muda o espaço e o compartilhamento." });
+        return;
+      }
+      let spaceId = doc.spaceId;
+      if (body.spaceId !== undefined) {
+        const next = await allowedSpaceId(req, body.spaceId);
+        if (next === null) {
+          res.status(400).json({ error: "Você não participa deste espaço." });
+          return;
+        }
+        spaceId = next;
+        if (next) set.spaceId = next;
+        else unset.spaceId = 1;
+      }
+      const shared = body.shared !== undefined ? body.shared === true : Boolean(doc.shared);
+      // Sem espaço não há com quem compartilhar.
+      set.shared = Boolean(spaceId) && shared;
+    }
+    if (!Object.keys(set).length && !Object.keys(unset).length) {
       const [data] = await withNames([doc]);
       res.json({ data });
       return;
     }
     const filter: Record<string, unknown> = { _id: doc._id };
-    if (req.body.rev !== undefined) {
-      const rev = Number(req.body.rev);
+    if (textChanged && body.rev !== undefined) {
+      const rev = Number(body.rev);
       // Anotações antigas não têm `rev`: valem como revisão 0.
       filter.rev = rev > 0 ? rev : { $in: [0, null] };
     }
-    const saved = await Note.findOneAndUpdate(filter, { $set: set, $inc: { rev: 1 } }, { returnDocument: "after" }).lean();
+    const update: Record<string, unknown> = { $set: set };
+    if (Object.keys(unset).length) update.$unset = unset;
+    // Só o texto conta revisão: mudar a classificação não derruba quem está escrevendo.
+    if (textChanged) update.$inc = { rev: 1 };
+    const saved = await Note.findOneAndUpdate(filter, update, { returnDocument: "after" }).lean();
     if (!saved) {
       const current = await Note.findById(doc._id).lean();
       const [data] = current ? await withNames([current]) : [null];
@@ -221,7 +365,7 @@ export async function shareNote(req: Request, res: Response, next: NextFunction)
         type: "note_shared",
         title: `${req.user!.name} compartilhou uma anotação com você`,
         body: `"${doc.title || "Sem título"}" · ${permission === "edit" ? "você pode editar" : "somente leitura"}`,
-        link: "/anotacoes",
+        link: `/anotacoes/${String(doc._id)}`,
       });
     }
     const [data] = await withNames([doc.toJSON()]);

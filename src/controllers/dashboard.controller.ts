@@ -8,6 +8,7 @@ import ToolDocument from "../models/ToolDocument";
 import { hasModule } from "../lib/permissions";
 import { ownerScope, ownerScopeFor } from "../lib/ownership";
 import { entryTotal, todayBR } from "../lib/lateCharge";
+import { salesSeries } from "../lib/salesSeries";
 
 /** "AAAA-MM" de `count` meses até o mês informado (o último é o próprio mês). */
 export function lastMonths(month: string, count: number) {
@@ -79,6 +80,11 @@ export async function getDashboard(req: Request, res: Response, next: NextFuncti
           conversion: closedMonth ? Math.round((wonMonth.length / closedMonth) * 100) : null,
           overdueActions: openLeads.filter((l) => l.nextActionDate && l.nextActionDate.toISOString().slice(0, 10) < today).length,
         },
+        // Valor ganho por dia da semana, semana do mês e mês do ano (gráfico "Resultado de vendas").
+        salesSeries: salesSeries(
+          leads.filter((l) => l.status === "won"),
+          today,
+        ),
         finance: canSeeFinance
           ? {
               monthReceived: received,

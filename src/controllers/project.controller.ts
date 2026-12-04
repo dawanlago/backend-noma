@@ -6,6 +6,8 @@ import Lead from "../models/Lead";
 import Project, { PROJECT_STATUSES, type IProject, type ProjectStatus } from "../models/Project";
 import ProjectTemplate, { DEFAULT_PROJECT_PHASES, type IProjectTemplatePhase } from "../models/ProjectTemplate";
 import Task, { type ITask } from "../models/Task";
+import ProjectUpdate from "../models/ProjectUpdate";
+import { applyDemandFields } from "../lib/taskFields";
 import ToolDocument from "../models/ToolDocument";
 import User from "../models/User";
 import { notify } from "../lib/notifications";
@@ -14,6 +16,25 @@ import { projectScope, seesAllProjects } from "../lib/projectAccess";
 import { DURATION_UNITS, PROJECT_KINDS, sanitizeDuration, type DurationUnit, type ProjectKind } from "../lib/projectDuration";
 import { decorateTasks, normalizeAssignees, notifyNewMembers } from "../lib/taskAccess";
 import { clampPercent, countTasks, progressFromCounts, type TaskCounts } from "../lib/projectProgress";
+import { isRecurrence } from "../lib/projectBoard";
+import { currentOrgId } from "../lib/tenant";
+
+/** Equipe do projeto: só usuários ativos da empresa (até 30), sem repetir. */
+async function validMembers(value: unknown): Promise<Types.ObjectId[]> {
+  if (!Array.isArray(value)) return [];
+  const ids = [...new Set(value.filter((id) => typeof id === "string" && OBJECT_ID.test(id)).map(String))].slice(0, 30);
+  if (!ids.length) return [];
+  const orgId = currentOrgId();
+  const users = await User.find({
+    _id: { $in: ids },
+    isActive: { $ne: false },
+    ...(orgId ? { $or: [{ "memberships.orgId": new Types.ObjectId(orgId) }, { isSuperAdmin: true }] } : {}),
+  })
+    .select("_id")
+    .lean();
+  const valid = new Set(users.map((user) => String(user._id)));
+  return ids.filter((id) => valid.has(id)).map((id) => new Types.ObjectId(id));
+}
 
 const OBJECT_ID = /^[a-f0-9]{24}$/;
 
@@ -67,7 +88,7 @@ async function clientNameFor(contactId?: Types.ObjectId, companyId?: Types.Objec
 }
 
 /** Aplica o corpo da requisição (criação e edição). */
-async function applyBody(req: Request, project: IProject, body: Record<string, unknown>) {
+export async function applyBody(req: Request, project: IProject, body: Record<string, unknown>) {
   if (typeof body.name === "string" && body.name.trim()) project.name = body.name.trim();
   if (typeof body.notes === "string") project.notes = body.notes;
   if (typeof body.status === "string" && PROJECT_STATUSES.includes(body.status as ProjectStatus)) project.status = body.status as ProjectStatus;
@@ -76,8 +97,17 @@ async function applyBody(req: Request, project: IProject, body: Record<string, u
   if (typeof body.kind === "string" && PROJECT_KINDS.includes(body.kind as ProjectKind)) project.kind = body.kind as ProjectKind;
   if (typeof body.durationUnit === "string" && DURATION_UNITS.includes(body.durationUnit as DurationUnit)) project.durationUnit = body.durationUnit as DurationUnit;
   if (body.durationValue !== undefined) project.durationValue = sanitizeDuration(body.durationValue, project.durationUnit);
+  // Recorrência do cartão (quadro): "none" = projeto único; as demais, recorrente.
+  if (isRecurrence(body.recurrence)) {
+    project.recurrence = body.recurrence;
+    project.kind = body.recurrence === "none" ? "unico" : "recorrente";
+  }
+  if (typeof body.autoRenew === "boolean") project.autoRenew = body.autoRenew;
+  if (typeof body.deliveryType === "string") project.deliveryType = body.deliveryType.trim().slice(0, 80);
+  if (typeof body.format === "string") project.format = body.format.trim().slice(0, 80);
   if (body.value !== undefined) project.value = Math.max(0, Math.round((Number(body.value) || 0) * 100) / 100);
   if (body.supervisorId !== undefined) project.supervisorId = idOrUndefined(body.supervisorId);
+  if (Array.isArray(body.memberIds)) project.set("memberIds", await validMembers(body.memberIds));
   // Trocar o responsável: quem vê só os próprios projetos não passa o projeto para outra pessoa.
   if (body.ownerId !== undefined && seesAllProjects(req)) {
     const ownerId = idOrUndefined(body.ownerId);
@@ -125,6 +155,7 @@ interface LeanProject {
   _id: Types.ObjectId;
   ownerId: Types.ObjectId;
   supervisorId?: Types.ObjectId;
+  memberIds?: Types.ObjectId[];
   status: ProjectStatus;
   dueDate: string;
   phases: { _id: Types.ObjectId; weight: number; manualProgress: number }[];
@@ -133,7 +164,7 @@ interface LeanProject {
 
 /** Nomes do responsável/supervisor, progresso e atraso, como o frontend espera. */
 async function decorate(projects: LeanProject[], counts?: Map<string, TaskCounts>) {
-  const userIds = [...new Set(projects.flatMap((project) => [project.ownerId, project.supervisorId]).filter(Boolean).map(String))];
+  const userIds = [...new Set(projects.flatMap((project) => [project.ownerId, project.supervisorId, ...(project.memberIds || [])]).filter(Boolean).map(String))];
   const users = userIds.length ? await User.find({ _id: { $in: userIds } }).select("name avatarUrl").lean() : [];
   const byId = new Map(users.map((user) => [String(user._id), user]));
   const taskMap = counts || (await taskCounts(projects.map((project) => project._id)));
@@ -151,6 +182,11 @@ async function decorate(projects: LeanProject[], counts?: Map<string, TaskCounts
       ownerAvatar: owner?.avatarUrl || "",
       supervisorName: supervisor?.name || "",
       supervisorAvatar: supervisor?.avatarUrl || "",
+      memberIds: (project.memberIds || []).map(String),
+      members: (project.memberIds || []).map((id) => {
+        const member = byId.get(String(id));
+        return { _id: String(id), name: member?.name || "", avatar: member?.avatarUrl || "" };
+      }),
       progress,
       late: Boolean(active && project.dueDate && project.dueDate < now),
     };
@@ -165,7 +201,7 @@ export async function listProjects(req: Request, res: Response, next: NextFuncti
     if (status === "active") filter.status = { $in: ["planejamento", "em_andamento", "pausado"] };
     else if (PROJECT_STATUSES.includes(status as ProjectStatus)) filter.status = status;
     if (typeof req.query.ownerId === "string" && isValidObjectId(req.query.ownerId) && seesAllProjects(req)) {
-      filter.$and = [{ $or: [{ ownerId: req.query.ownerId }, { supervisorId: req.query.ownerId }] }];
+      filter.$and = [{ $or: [{ ownerId: req.query.ownerId }, { supervisorId: req.query.ownerId }, { memberIds: req.query.ownerId }] }];
     }
     if (typeof req.query.leadId === "string" && isValidObjectId(req.query.leadId)) filter.leadId = req.query.leadId;
     const docs = (await Project.find(filter).sort({ dueDate: 1, createdAt: -1 }).limit(1000).lean()) as unknown as LeanProject[];
@@ -187,7 +223,7 @@ async function withTaskNames<T extends { ownerId?: unknown; assigneeIds?: unknow
 }
 
 /** Projeto completo: progresso, demandas e títulos dos documentos ligados. */
-async function detail(project: IProject) {
+export async function detail(project: IProject) {
   const tasks = await Task.find({ projectId: project._id }).sort({ done: 1, dueDate: 1, createdAt: 1 }).lean();
   const counts = new Map([[String(project._id), countTasks(tasks)]]);
   const [decorated] = await decorate([project.toObject() as unknown as LeanProject], counts);
@@ -233,7 +269,7 @@ export async function createProject(req: Request, res: Response, next: NextFunct
   }
 }
 
-async function notifySupervisor(req: Request, project: IProject, previous: string | undefined) {
+export async function notifySupervisor(req: Request, project: IProject, previous: string | undefined) {
   const supervisor = project.supervisorId ? String(project.supervisorId) : "";
   if (!supervisor || supervisor === previous || supervisor === String(req.user!._id)) return;
   await notify([supervisor], {
@@ -251,8 +287,18 @@ export async function updateProject(req: Request, res: Response, next: NextFunct
     const previousSupervisor = project.supervisorId ? String(project.supervisorId) : undefined;
     const previousOwner = String(project.ownerId);
     const previousPhases = new Set(project.phases.map((phase) => String(phase._id)));
+    const previousMembers = new Set((project.memberIds || []).map(String));
     await applyBody(req, project, (req.body || {}) as Record<string, unknown>);
     await project.save();
+    const addedMembers = (project.memberIds || []).map(String).filter((id) => !previousMembers.has(id) && id !== String(req.user!._id));
+    if (addedMembers.length) {
+      await notify(addedMembers, {
+        type: "project_member",
+        title: `Você entrou na equipe do projeto "${project.name}"`,
+        body: `Adicionado por ${req.user!.name}.`,
+        link: `/projetos/${project._id}`,
+      });
+    }
     // Etapa removida: as demandas dela ficam sem etapa (não se perdem).
     const kept = new Set(project.phases.map((phase) => String(phase._id)));
     const removed = [...previousPhases].filter((id) => !kept.has(id));
@@ -279,6 +325,7 @@ export async function deleteProject(req: Request, res: Response, next: NextFunct
     const project = await Project.findOneAndDelete({ _id: req.params.id, ...projectScope(req) });
     if (!project) return notFound(res);
     await Task.updateMany({ projectId: project._id }, { $unset: { projectId: 1, phaseId: 1 } });
+    await ProjectUpdate.deleteMany({ projectId: project._id });
     res.status(204).send();
   } catch (error) {
     next(error);
@@ -290,7 +337,7 @@ function escapeRegex(value: string) {
 }
 
 /** Briefing ligado à negociação: o que tem `data.leadId`, senão o do mesmo cliente. */
-async function briefingForLead(leadId: Types.ObjectId, names: string[]) {
+export async function briefingForLead(leadId: Types.ObjectId, names: string[]) {
   const byLead = await ToolDocument.findOne({ tool: "briefing", "data.leadId": String(leadId) }).sort({ updatedAt: -1 }).select("_id").lean();
   if (byLead) return byLead._id;
   const clean = names.map((name) => name.trim()).filter(Boolean);
@@ -306,7 +353,7 @@ async function briefingForLead(leadId: Types.ObjectId, names: string[]) {
 }
 
 /** Negociação que o usuário pode abrir (pelo nível no CRM; quem vê todos os projetos também). */
-function leadScope(req: Request): Record<string, unknown> {
+export function leadScope(req: Request): Record<string, unknown> {
   const level = req.access?.levels.crm;
   if (level === "all" || seesAllProjects(req)) return {};
   return { ownerId: req.user!._id };
@@ -378,6 +425,7 @@ function applyTaskBody(task: ITask, project: IProject, body: Record<string, unkn
   if (ownerId) task.ownerId = ownerId;
   if (body.assigneeIds !== undefined) task.assigneeIds = normalizeAssignees(body.assigneeIds, task.ownerId);
   else if (ownerId) task.assigneeIds = task.assigneeIds.filter((id) => String(id) !== String(task.ownerId));
+  applyDemandFields(task, body);
 }
 
 async function notifyAssignee(req: Request, task: ITask, project: IProject) {

@@ -9,6 +9,7 @@ import { projectScope } from "../lib/projectAccess";
 import { recordScope } from "../lib/ownership";
 import { removeEvent, syncTask } from "../lib/googleCalendar";
 import { acrossOrgs, currentOrgId } from "../lib/tenant";
+import { applyDemandFields } from "../lib/taskFields";
 import {
   decorateTasks,
   findAccessibleTask,
@@ -50,6 +51,7 @@ async function applyBody(req: Request, task: ITask, body: Record<string, unknown
   }
   if (body.assigneeIds !== undefined) task.assigneeIds = normalizeAssignees(body.assigneeIds, task.ownerId);
   else if (task.isModified("ownerId")) task.assigneeIds = task.assigneeIds.filter((id) => String(id) !== String(task.ownerId));
+  applyDemandFields(task, body);
   // Etapa: só entre as etapas do projeto da demanda.
   if (body.phaseId !== undefined && task.projectId) {
     const phaseId = typeof body.phaseId === "string" ? body.phaseId : "";

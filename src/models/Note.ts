@@ -28,11 +28,49 @@ export interface INoteDemand {
   registeredAt?: Date;
 }
 
-/** Anotação livre. Sem grupo, aparece em "Anotações sem grupo". */
+export type NoteKind = "nota" | "parecer";
+
+/** Item do checklist de um parecer. */
+export interface INoteChecklistItem {
+  _id: Types.ObjectId;
+  text: string;
+  done: boolean;
+}
+
+/** Registros a que a nota se refere (opcional). */
+export interface INoteLinks {
+  projectId?: Types.ObjectId;
+  contactId?: Types.ObjectId;
+  taskId?: Types.ObjectId;
+  leadId?: Types.ObjectId;
+}
+
+export interface INoteAttachment {
+  name: string;
+  url: string;
+}
+
+/** Detalhes extras do parecer ("Mais detalhes"). */
+export interface INoteReview {
+  result: string;
+  steps: string;
+  nextStep: string;
+}
+
+/** Anotação livre ("nota") ou avaliação formal ("parecer"), opcionalmente num espaço. */
 export interface INote extends Document {
   _id: Types.ObjectId;
   ownerId: Types.ObjectId;
   groupId?: Types.ObjectId;
+  kind: NoteKind;
+  /** Espaço (grupo de pessoas) da nota. */
+  spaceId?: Types.ObjectId;
+  /** Compartilhada com os membros do espaço. */
+  shared: boolean;
+  checklist: INoteChecklistItem[];
+  review: INoteReview;
+  links: INoteLinks;
+  attachments: INoteAttachment[];
   title: string;
   /** Markdown (as anotações antigas em texto puro abrem como Markdown). */
   content: string;
@@ -55,6 +93,33 @@ const NoteSchema = new Schema<INote>(
   {
     ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     groupId: { type: Schema.Types.ObjectId, ref: "NoteGroup" },
+    kind: { type: String, enum: ["nota", "parecer"], default: "nota" },
+    spaceId: { type: Schema.Types.ObjectId, ref: "NoteSpace" },
+    shared: { type: Boolean, default: false },
+    checklist: {
+      type: [
+        new Schema<INoteChecklistItem>({
+          text: { type: String, trim: true, required: true },
+          done: { type: Boolean, default: false },
+        }),
+      ],
+      default: [],
+    },
+    review: {
+      result: { type: String, default: "" },
+      steps: { type: String, default: "" },
+      nextStep: { type: String, default: "" },
+    },
+    links: {
+      projectId: { type: Schema.Types.ObjectId, ref: "Project" },
+      contactId: { type: Schema.Types.ObjectId, ref: "Contact" },
+      taskId: { type: Schema.Types.ObjectId, ref: "Task" },
+      leadId: { type: Schema.Types.ObjectId, ref: "Lead" },
+    },
+    attachments: {
+      type: [new Schema<INoteAttachment>({ name: { type: String, trim: true, default: "" }, url: { type: String, trim: true, default: "" } }, { _id: false })],
+      default: [],
+    },
     title: { type: String, trim: true, default: "Sem título" },
     content: { type: String, default: "" },
     rev: { type: Number, default: 0 },
@@ -97,6 +162,7 @@ const NoteSchema = new Schema<INote>(
 
 NoteSchema.index({ ownerId: 1, groupId: 1, order: 1 });
 NoteSchema.index({ "shares.userId": 1 });
+NoteSchema.index({ spaceId: 1, shared: 1, createdAt: -1 });
 
 NoteSchema.plugin(tenantPlugin);
 

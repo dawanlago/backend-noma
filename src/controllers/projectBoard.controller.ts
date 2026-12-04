@@ -1,0 +1,332 @@
+import type { NextFunction, Request, Response } from "express";
+import { isValidObjectId, models, Types } from "mongoose";
+import Lead from "../models/Lead";
+import Project from "../models/Project";
+import ProjectBoard, { type IProjectBoard } from "../models/ProjectBoard";
+import ProjectCardTemplate from "../models/ProjectCardTemplate";
+import ProjectUpdate from "../models/ProjectUpdate";
+import Task from "../models/Task";
+import ToolDocument from "../models/ToolDocument";
+import { projectScope, seesAllProjects } from "../lib/projectAccess";
+import {
+  DEFAULT_BOARD_STAGES,
+  buildTemplateTasks,
+  isRecurrence,
+  recurrenceToProject,
+  resolveStageId,
+  sanitizeStages,
+  sanitizeTemplatePhases,
+  statusAfterMove,
+  templateSummary,
+  type Recurrence,
+} from "../lib/projectBoard";
+import { applyBody, briefingForLead, detail, leadScope, notifySupervisor } from "./project.controller";
+
+/** Quadro da empresa (cria com as etapas padrão na primeira vez). */
+async function loadBoard(): Promise<IProjectBoard> {
+  const board = await ProjectBoard.findOne();
+  if (board?.stages.length) return board;
+  const created = board || new ProjectBoard();
+  created.set("stages", DEFAULT_BOARD_STAGES);
+  await created.save();
+  return created;
+}
+
+function stagesOut(board: IProjectBoard) {
+  return board.stages.map((stage) => ({ _id: String(stage._id), name: stage.name, done: stage.done }));
+}
+
+/** GET /projects/board — etapas do quadro. */
+export async function getBoard(_req: Request, res: Response, next: NextFunction) {
+  try {
+    res.json({ data: { stages: stagesOut(await loadBoard()) } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** PUT /projects/board { stages } — renomear, reordenar, incluir e remover etapas. Só quem vê todos os projetos. */
+export async function saveBoard(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!seesAllProjects(req)) {
+      res.status(403).json({ error: "Só quem vê todos os projetos pode mudar as etapas do quadro." });
+      return;
+    }
+    const board = await loadBoard();
+    const stages = sanitizeStages(req.body?.stages, board.stages);
+    if (!stages) {
+      res.status(400).json({ error: "Informe ao menos uma etapa." });
+      return;
+    }
+    // Só uma etapa de entrega (a primeira marcada).
+    let seenDone = false;
+    for (const stage of stages) {
+      if (stage.done && seenDone) stage.done = false;
+      if (stage.done) seenDone = true;
+    }
+    const kept = new Set(stages.map((stage) => String(stage._id)));
+    const removed = board.stages.map((stage) => String(stage._id)).filter((id) => !kept.has(id));
+    board.set("stages", stages);
+    await board.save();
+    // Projetos de etapas removidas voltam para a posição padrão (primeira etapa / entregue).
+    if (removed.length) await Project.updateMany({ boardStageId: { $in: removed } }, { $unset: { boardStageId: 1 } });
+    res.json({ data: { stages: stagesOut(board) } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * GET /projects/board/stats — por projeto visível: etapa do quadro (resolvida para os projetos
+ * antigos), tempo registrado (total) e nº de atualizações do dia publicadas.
+ */
+export async function boardStats(req: Request, res: Response, next: NextFunction) {
+  try {
+    const [board, projects] = await Promise.all([loadBoard(), Project.find(projectScope(req)).select("_id status boardStageId").limit(1000).lean()]);
+    const ids = projects.map((project) => project._id);
+    const stats: Record<string, { stageId: string; sec: number; updates: number }> = {};
+    for (const project of projects) stats[String(project._id)] = { stageId: resolveStageId(project, board.stages), sec: 0, updates: 0 };
+    if (ids.length) {
+      const updates = await ProjectUpdate.aggregate<{ _id: Types.ObjectId; count: number }>([
+        { $match: { projectId: { $in: ids } } },
+        { $group: { _id: "$projectId", count: { $sum: 1 } } },
+      ]);
+      for (const row of updates) if (stats[String(row._id)]) stats[String(row._id)].updates = row.count;
+      // Registro de tempo (modelo do módulo de tempo): soma das entradas; a que está rodando conta até agora.
+      const TimeEntry = models.TimeEntry;
+      if (TimeEntry) {
+        const times = await TimeEntry.aggregate<{ _id: Types.ObjectId; sec: number }>([
+          { $match: { projectId: { $in: ids } } },
+          {
+            $group: {
+              _id: "$projectId",
+              sec: {
+                $sum: {
+                  $cond: [
+                    { $ifNull: ["$endedAt", false] },
+                    { $ifNull: ["$durationSec", 0] },
+                    { $divide: [{ $subtract: ["$$NOW", "$startedAt"] }, 1000] },
+                  ],
+                },
+              },
+            },
+          },
+        ]);
+        for (const row of times) if (stats[String(row._id)]) stats[String(row._id)].sec = Math.max(0, Math.round(row.sec));
+      }
+    }
+    res.json({ data: stats });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** POST /projects/:id/move { stageId } — muda o cartão de etapa (e o status quando entra/sai da entrega). */
+export async function moveProject(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!isValidObjectId(req.params.id)) {
+      res.status(404).json({ error: "Projeto não encontrado." });
+      return;
+    }
+    const project = await Project.findOne({ _id: req.params.id, ...projectScope(req) });
+    if (!project) {
+      res.status(404).json({ error: "Projeto não encontrado." });
+      return;
+    }
+    const board = await loadBoard();
+    const target = board.stages.find((stage) => String(stage._id) === String(req.body?.stageId));
+    if (!target) {
+      res.status(400).json({ error: "Etapa não encontrada." });
+      return;
+    }
+    project.boardStageId = target._id;
+    project.status = statusAfterMove(project.status, target, board.stages);
+    await project.save();
+    res.json({ data: { _id: String(project._id), boardStageId: String(target._id), status: project.status, completedAt: project.completedAt } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/* ---------- Modelos de cartão ---------- */
+
+function templateBody(body: Record<string, unknown>) {
+  const phases = sanitizeTemplatePhases(body.phases);
+  const recurrence: Recurrence = isRecurrence(body.recurrence) ? body.recurrence : "none";
+  const summary = typeof body.summary === "string" && body.summary.trim() ? body.summary.trim().slice(0, 200) : templateSummary(phases, recurrence);
+  return {
+    phases,
+    recurrence,
+    summary,
+    deliveryType: typeof body.deliveryType === "string" ? body.deliveryType.trim().slice(0, 80) : "",
+    format: typeof body.format === "string" ? body.format.trim().slice(0, 80) : "",
+  };
+}
+
+/** GET /project-card-templates */
+export async function listCardTemplates(_req: Request, res: Response, next: NextFunction) {
+  try {
+    res.json({ data: await ProjectCardTemplate.find().sort({ createdAt: 1 }).limit(100).lean() });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** POST /project-card-templates */
+export async function createCardTemplate(req: Request, res: Response, next: NextFunction) {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.name !== "string" || !body.name.trim()) {
+      res.status(400).json({ error: "Informe o nome do modelo." });
+      return;
+    }
+    const template = await ProjectCardTemplate.create({ name: body.name.trim().slice(0, 120), ...templateBody(body), createdBy: req.user!._id });
+    res.status(201).json({ data: template.toObject() });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** PATCH /project-card-templates/:id */
+export async function updateCardTemplate(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!isValidObjectId(req.params.id)) {
+      res.status(404).json({ error: "Modelo não encontrado." });
+      return;
+    }
+    const template = await ProjectCardTemplate.findById(req.params.id);
+    if (!template) {
+      res.status(404).json({ error: "Modelo não encontrado." });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.name === "string" && body.name.trim()) template.name = body.name.trim().slice(0, 120);
+    const values = templateBody({
+      phases: body.phases ?? template.phases,
+      recurrence: body.recurrence ?? template.recurrence,
+      summary: body.summary ?? template.summary,
+      deliveryType: body.deliveryType ?? template.deliveryType,
+      format: body.format ?? template.format,
+    });
+    template.set(values);
+    await template.save();
+    res.json({ data: template.toObject() });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** DELETE /project-card-templates/:id */
+export async function deleteCardTemplate(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!isValidObjectId(req.params.id)) {
+      res.status(404).json({ error: "Modelo não encontrado." });
+      return;
+    }
+    const removed = await ProjectCardTemplate.findOneAndDelete({ _id: req.params.id });
+    if (!removed) {
+      res.status(404).json({ error: "Modelo não encontrado." });
+      return;
+    }
+    res.status(204).send();
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /projects/cards — "Criar cartão": projeto + etapas + demandas do modelo (atividades).
+ * Corpo: dados do projeto (name, contactId, companyId, startDate, dueDate, ownerId, supervisorId...),
+ * `recurrence`, `phases: [{ name, weight, demands: [{ title, type?, offsetDays? }] }]`,
+ * `deliveryType`, `format`, `leadId?` (negociação ganha) e `saveAsTemplate?: { name }`.
+ */
+export async function createCard(req: Request, res: Response, next: NextFunction) {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.name !== "string" || !body.name.trim()) {
+      res.status(400).json({ error: "Informe o nome do cartão." });
+      return;
+    }
+    const { phases, recurrence, deliveryType, format } = templateBody(body);
+    const board = await loadBoard();
+    const project = new Project({ ownerId: req.user!._id, createdBy: req.user!._id, boardStageId: board.stages[0]?._id });
+
+    // Negociação ganha: liga proposta/briefing e cliente (sem duplicar o projeto da negociação).
+    if (typeof body.leadId === "string" && isValidObjectId(body.leadId)) {
+      const lead = await Lead.findOne({ _id: body.leadId, ...leadScope(req) });
+      if (!lead) {
+        res.status(404).json({ error: "Negociação não encontrada." });
+        return;
+      }
+      const existing = await Project.findOne({ leadId: lead._id, ...projectScope(req) }).select("_id name").lean();
+      if (existing) {
+        res.status(409).json({ error: `A negociação já tem o projeto "${existing.name}".`, projectId: String(existing._id) });
+        return;
+      }
+      const proposal = await ToolDocument.findOne({ tool: "proposal", "data.leadId": String(lead._id) }).sort({ updatedAt: -1 }).select("_id").lean();
+      project.leadId = lead._id;
+      project.proposalId = proposal?._id;
+      project.briefingId = await briefingForLead(lead._id, [lead.contactName, lead.company, lead.name]);
+      project.value = lead.closedValue ?? lead.value ?? 0;
+      if (lead.contactId) project.contactId = lead.contactId;
+      if (lead.companyId) project.companyId = lead.companyId;
+      project.clientName = lead.company || lead.contactName || "";
+    }
+
+    const shape = recurrenceToProject(recurrence);
+    const { leadId: _lead, phases: _phases, recurrence: _recurrence, saveAsTemplate: _save, ...rest } = body;
+    await applyBody(req, project, {
+      kind: shape.kind,
+      durationUnit: shape.durationUnit,
+      durationValue: shape.durationValue,
+      ...rest,
+      recurrence,
+      deliveryType,
+      format,
+    });
+    project.set(
+      "phases",
+      phases.map((phase) => ({ name: phase.name, weight: phase.weight, manualProgress: 0 })),
+    );
+    await project.save();
+
+    const tasks = buildTemplateTasks(phases, project.phases, project.startDate);
+    if (tasks.length) {
+      await Task.insertMany(
+        tasks.map((task) => ({
+          ...task,
+          phaseId: task.phaseId ? new Types.ObjectId(task.phaseId) : undefined,
+          ownerId: project.ownerId,
+          projectId: project._id,
+          // Tipo de entrega e formato do cartão valem para as demandas criadas do modelo.
+          deliveryType: project.deliveryType,
+          format: project.format,
+          leadId: project.leadId,
+        })),
+      );
+    }
+
+    let template = null;
+    const save = body.saveAsTemplate as { name?: unknown } | undefined;
+    if (save && typeof save === "object") {
+      const name = typeof save.name === "string" && save.name.trim() ? save.name.trim().slice(0, 120) : project.name;
+      template = await ProjectCardTemplate.create({
+        name,
+        ...templateBody({ phases, recurrence, deliveryType, format, summary: typeof (save as { summary?: unknown }).summary === "string" ? (save as { summary: string }).summary : "" }),
+        createdBy: req.user!._id,
+      });
+    }
+
+    if (project.leadId) {
+      await Lead.updateOne(
+        { _id: project.leadId },
+        { $push: { history: { at: new Date(), text: `Projeto "${project.name}" criado`, userName: req.user!.name } } },
+        { timestamps: false },
+      );
+    }
+    await notifySupervisor(req, project, undefined);
+    res.status(201).json({ data: await detail(project), template: template ? template.toObject() : null });
+  } catch (error) {
+    next(error);
+  }
+}

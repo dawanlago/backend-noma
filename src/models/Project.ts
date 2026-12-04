@@ -1,6 +1,7 @@
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
 import { tenantPlugin } from "../lib/tenant";
 import { DURATION_UNITS, PROJECT_KINDS, computeEndDate, type DurationUnit, type ProjectKind } from "../lib/projectDuration";
+import { RECURRENCES, type Recurrence } from "../lib/projectBoard";
 
 export const PROJECT_STATUSES = ["planejamento", "em_andamento", "pausado", "concluido", "cancelado"] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
@@ -26,6 +27,8 @@ export interface IProject extends Document {
   createdBy?: Types.ObjectId;
   /** Supervisão: acompanha o projeto e também o enxerga no acesso "Só os meus". */
   supervisorId?: Types.ObjectId;
+  /** Equipe do projeto: também enxerga o projeto no acesso "Só os meus". */
+  memberIds: Types.ObjectId[];
   name: string;
   contactId?: Types.ObjectId;
   companyId?: Types.ObjectId;
@@ -49,6 +52,14 @@ export interface IProject extends Document {
   endDate: string;
   phases: Types.DocumentArray<IProjectPhase & Types.Subdocument>;
   notes: string;
+  /** Etapa (coluna) do quadro de projetos (ProjectBoard.stages). */
+  boardStageId?: Types.ObjectId;
+  /** Recorrência do cartão (none = sem recorrência) e renovação automática do contrato. */
+  recurrence: Recurrence;
+  autoRenew: boolean;
+  /** Tipo de entrega (ex.: Reels) e formato (ex.: 9:16 · 30s), vindos do modelo do cartão. */
+  deliveryType: string;
+  format: string;
   completedAt?: Date;
   orgId?: Types.ObjectId;
   createdAt: Date;
@@ -68,6 +79,7 @@ const ProjectSchema = new Schema<IProject>(
     ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     createdBy: { type: Schema.Types.ObjectId, ref: "User" },
     supervisorId: { type: Schema.Types.ObjectId, ref: "User" },
+    memberIds: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
     name: { type: String, required: true, trim: true },
     contactId: { type: Schema.Types.ObjectId, ref: "Contact" },
     companyId: { type: Schema.Types.ObjectId, ref: "Company" },
@@ -85,6 +97,11 @@ const ProjectSchema = new Schema<IProject>(
     endDate: DATE,
     phases: { type: [PhaseSchema], default: [] },
     notes: { type: String, default: "" },
+    boardStageId: { type: Schema.Types.ObjectId },
+    recurrence: { type: String, enum: RECURRENCES, default: "none" },
+    autoRenew: { type: Boolean, default: false },
+    deliveryType: { type: String, trim: true, default: "" },
+    format: { type: String, trim: true, default: "" },
     completedAt: { type: Date },
   },
   { timestamps: true },
@@ -98,6 +115,7 @@ ProjectSchema.pre("save", function syncDerived() {
 
 ProjectSchema.index({ ownerId: 1, status: 1 });
 ProjectSchema.index({ supervisorId: 1 });
+ProjectSchema.index({ memberIds: 1 });
 ProjectSchema.index({ leadId: 1 });
 
 ProjectSchema.plugin(tenantPlugin);

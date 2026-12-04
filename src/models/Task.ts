@@ -46,6 +46,15 @@ export interface ITask extends Document {
   orgId?: Types.ObjectId;
   /** Quando o lembrete já foi enviado (não repete). */
   remindedAt?: Date;
+  /** Cartão de demanda (projetos): ver lib/taskFields. */
+  deliveryType: string;
+  format: string;
+  materialsUrl: string;
+  referenceUrl: string;
+  adjustmentRounds: number;
+  customFields: { label: string; value: string }[];
+  attachments: { name: string; url: string }[];
+  useStandardCard: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -76,6 +85,20 @@ const TaskSchema = new Schema<ITask>(
     duration: { type: Number, default: 60, min: 5, max: 1440 },
     googleEventId: { type: String, default: "" },
     remindedAt: { type: Date },
+    deliveryType: { type: String, trim: true, default: "" },
+    format: { type: String, trim: true, default: "" },
+    materialsUrl: { type: String, trim: true, default: "" },
+    referenceUrl: { type: String, trim: true, default: "" },
+    adjustmentRounds: { type: Number, min: 0, max: 99, default: 0 },
+    customFields: {
+      type: [new Schema({ label: { type: String, trim: true, required: true }, value: { type: String, default: "" } }, { _id: false })],
+      default: [],
+    },
+    attachments: {
+      type: [new Schema({ name: { type: String, trim: true, required: true }, url: { type: String, trim: true, default: "" } }, { _id: false })],
+      default: [],
+    },
+    useStandardCard: { type: Boolean, default: true },
   },
   { timestamps: true },
 );

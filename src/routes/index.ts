@@ -12,6 +12,7 @@ import {
   updateDocument,
 } from "../controllers/crud.controller";
 import { getDashboard } from "../controllers/dashboard.controller";
+import { getActivityFeed } from "../controllers/activity.controller";
 import { createProduct, updateProduct } from "../controllers/product.controller";
 import { createUser, deleteUser, getUser, listUsers, updateUser } from "../controllers/user.controller";
 import { createRole, deleteRole, listRoles, updateRole } from "../controllers/role.controller";
@@ -62,8 +63,10 @@ import {
   createNote,
   deleteGroup,
   deleteNote,
+  getNote,
   listGroups,
   listNotes,
+  listTodayNotes,
   moveNote,
   shareNote,
   unshareNote,
@@ -71,6 +74,7 @@ import {
   updateNote,
 } from "../controllers/note.controller";
 import { dismissNoteDemand, extractNoteDemands, noteDemandsAiAvailable, registerNoteDemand } from "../controllers/noteDemand.controller";
+import { createSpace, deleteSpace, listSpaces, updateSpace } from "../controllers/noteSpace.controller";
 import {
   createForm,
   deleteForm,
@@ -162,6 +166,7 @@ import { requireAdmin, requireAuth, requireModule } from "../middlewares/auth";
 import { googleCallback, googleConnect, googleDisconnect, googleStatus } from "../controllers/google.controller";
 import { listIntegrations, updateIntegration } from "../controllers/integration.controller";
 import { chatWithAssistant } from "../controllers/assistant.controller";
+import * as timeRoutes from "./time";
 import * as whatsappRoutes from "./whatsapp";
 import * as assinafyRoutes from "./assinafy";
 import * as automationRoutes from "./automation";
@@ -215,6 +220,7 @@ router.use(assinafyRoutes.privateRouter);
 router.use(automationRoutes.privateRouter);
 router.use(mediaRoutes.privateRouter);
 router.use(projectRoutes.privateRouter);
+router.use(timeRoutes.privateRouter);
 
 // Assistente (Claude): consulta CRM, agenda, propostas, contatos e financeiro conforme o acesso de cada um.
 router.post("/assistant/chat", chatWithAssistant);
@@ -227,6 +233,7 @@ const settingsAccess = requireModule("configuracoes");
 const baseWrite = requireModule("base", "crm", "financeiro", "formularios");
 
 router.get("/dashboard", getDashboard);
+router.get("/activity/feed", getActivityFeed);
 
 router.get("/settings", readSettings);
 router.patch("/settings", settingsAccess, updateSettings);
@@ -341,6 +348,7 @@ router.delete("/tasks/:id", deleteTask);
 const notesAccess = requireModule("anotacoes");
 router.get("/notes", notesAccess, listNotes);
 router.post("/notes", notesAccess, createNote);
+router.get("/notes/today", notesAccess, listTodayNotes);
 router.patch("/notes/:id", notesAccess, updateNote);
 router.delete("/notes/:id", notesAccess, deleteNote);
 router.put("/notes/:id/group", notesAccess, moveNote);
@@ -350,6 +358,11 @@ router.get("/notes/demands/ai-available", notesAccess, noteDemandsAiAvailable);
 router.post("/notes/:id/demands/extract", notesAccess, extractNoteDemands);
 router.post("/notes/:id/demands/:demandId/register", notesAccess, registerNoteDemand);
 router.delete("/notes/:id/demands/:demandId", notesAccess, dismissNoteDemand);
+router.get("/notes/:id", notesAccess, getNote);
+router.get("/note-spaces", notesAccess, listSpaces);
+router.post("/note-spaces", notesAccess, createSpace);
+router.patch("/note-spaces/:id", notesAccess, updateSpace);
+router.delete("/note-spaces/:id", notesAccess, deleteSpace);
 router.get("/note-groups", notesAccess, listGroups);
 router.post("/note-groups", notesAccess, createGroup);
 router.patch("/note-groups/:id", notesAccess, updateGroup);
