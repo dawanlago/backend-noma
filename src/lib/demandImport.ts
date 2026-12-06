@@ -3,8 +3,8 @@
  *
  * O servidor lê o arquivo (ou baixa o CSV do Google), devolve a tabela com as colunas
  * reconhecidas e, na prévia e na importação, valida cada linha: título, descrição, prazo,
- * responsável (nome ou e-mail), etapa do projeto (nome ou número) e etapas da demanda
- * separadas por ";".
+ * responsável (nome ou e-mail), etapa do projeto (nome ou número), etapas da demanda
+ * separadas por ";", link do briefing e link dos vídeos (http/https).
  */
 import { inflateRawSync } from "node:zlib";
 
@@ -13,19 +13,24 @@ export const DEMAND_IMPORT_MAX_ROWS = 500;
 /** Tamanho máximo do arquivo/planilha (5 MB). */
 export const DEMAND_IMPORT_MAX_BYTES = 5 * 1024 * 1024;
 
-export const DEMAND_IMPORT_FIELDS = ["title", "notes", "dueDate", "owner", "phase", "steps"] as const;
+export const DEMAND_IMPORT_FIELDS = ["title", "notes", "dueDate", "owner", "phase", "steps", "briefingUrl", "videosUrl"] as const;
 export type DemandImportField = (typeof DEMAND_IMPORT_FIELDS)[number];
 export type DemandImportMapping = Record<DemandImportField, number>;
 
 /** Nomes de cabeçalho reconhecidos (sem acento, minúsculas). */
 const ALIASES: Record<DemandImportField, string[]> = {
   title: ["titulo", "título", "demanda", "nome", "tarefa", "atividade", "title", "nome da demanda", "titulo da demanda"],
-  notes: ["descricao", "observacoes", "observacao", "obs", "detalhes", "notas", "description", "notes", "briefing"],
+  notes: ["descricao", "observacoes", "observacao", "obs", "detalhes", "notas", "description", "notes"],
   dueDate: ["prazo", "data", "entrega", "data de entrega", "prazo de entrega", "vencimento", "due date", "deadline"],
   owner: ["responsavel", "responsaveis", "dono", "e-mail", "email", "pessoa", "owner", "assignee", "quem"],
   phase: ["etapa", "fase", "etapa do projeto", "fase do projeto", "coluna", "phase", "stage"],
   steps: ["etapas da demanda", "checklist", "etapas", "subtarefas", "passos", "steps", "itens"],
+  briefingUrl: ["link do briefing", "links do briefing", "link briefing", "briefing", "url do briefing", "briefing url", "briefing link"],
+  videosUrl: ["link dos videos", "links dos videos", "link do video", "link de video", "link dos video", "videos", "video", "url dos videos", "video url", "videos link"],
 };
+
+/** Campos extras gravados na demanda como "Campos adicionados" (aparecem como links clicáveis). */
+export const DEMAND_IMPORT_LINK_LABELS = { briefingUrl: "Link do briefing", videosUrl: "Link dos vídeos" } as const;
 
 export function fold(value: string): string {
   return value
@@ -305,7 +310,8 @@ export function detectDemandMapping(headers: string[]): DemandImportMapping {
   const folded = headers.map(fold);
   const used = new Set<number>();
   // "Etapas da demanda" antes de "Etapa" (o nome mais específico ganha).
-  const order: DemandImportField[] = ["steps", "title", "notes", "dueDate", "owner", "phase"];
+  // Links antes de Descrição/Título (ex.: "Link do briefing" não é a descrição).
+  const order: DemandImportField[] = ["steps", "briefingUrl", "videosUrl", "title", "notes", "dueDate", "owner", "phase"];
   for (const field of order) {
     const aliases = ALIASES[field].map(fold);
     const index = folded.findIndex((header, i) => !used.has(i) && aliases.includes(header));
@@ -387,6 +393,24 @@ export interface ImportPhase {
   name: string;
 }
 
+/** Link opcional: vazio ou http(s) válido (até 2000 caracteres). */
+export function parseImportLink(value: string, label: string): { url: string; error?: string } {
+  const text = value.trim();
+  if (!text) return { url: "" };
+  const candidate = /^www\./i.test(text) ? `https://${text}` : text;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return { url: "", error: `${label} inválido: "${text.slice(0, 60)}" (use http:// ou https://)` };
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname || /\s/.test(candidate)) {
+    return { url: "", error: `${label} inválido: "${text.slice(0, 60)}" (use http:// ou https://)` };
+  }
+  if (candidate.length > 2000) return { url: "", error: `${label} muito longo (máximo 2000 caracteres)` };
+  return { url: candidate };
+}
+
 /** Pessoa pelo e-mail, nome completo ou, se for única, pelo primeiro nome / começo do nome. */
 export function matchPerson(value: string, people: ImportPerson[]): ImportPerson | null {
   const key = fold(value);
@@ -437,6 +461,8 @@ export interface DemandImportRow {
   phaseId: string;
   phaseName: string;
   steps: string[];
+  briefingUrl: string;
+  videosUrl: string;
   errors: string[];
 }
 
@@ -455,6 +481,10 @@ export function normalizeDemandRows(rows: TableRow[], mapping: DemandImportMappi
     const phaseText = cell(row, "phase");
     const phase = phaseText ? matchPhase(phaseText, phases) : null;
     if (phaseText && !phase) errors.push(`Etapa não existe no projeto: "${phaseText}"`);
+    const briefing = parseImportLink(cell(row, "briefingUrl"), "Link do briefing");
+    if (briefing.error) errors.push(briefing.error);
+    const videos = parseImportLink(cell(row, "videosUrl"), "Link dos vídeos");
+    if (videos.error) errors.push(videos.error);
     return {
       line: row.line,
       title,
@@ -465,6 +495,8 @@ export function normalizeDemandRows(rows: TableRow[], mapping: DemandImportMappi
       phaseId: phase?._id || "",
       phaseName: phase?.name || "",
       steps: splitSteps(cell(row, "steps")),
+      briefingUrl: briefing.url,
+      videosUrl: videos.url,
       errors,
     };
   });

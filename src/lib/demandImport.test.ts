@@ -9,6 +9,7 @@ import {
   normalizeDemandRows,
   parseCsv,
   parseImportDate,
+  parseImportLink,
   readTableFile,
   readXlsx,
   sanitizeMapping,
@@ -135,9 +136,20 @@ describe("colunas", () => {
       owner: 3,
       phase: 4,
       steps: 5,
+      briefingUrl: -1,
+      videosUrl: -1,
     });
     expect(detectDemandMapping(["Fase do projeto", "Nome da demanda", "E-mail", "Checklist"])).toMatchObject({ phase: 0, title: 1, owner: 2, steps: 3 });
     expect(detectDemandMapping(["Coisa", "Outra"]).title).toBe(-1);
+  });
+
+  it("reconhece as colunas de links (modelo e variações) sem confundir com a descrição", () => {
+    expect(
+      detectDemandMapping(["Título", "Descrição", "Prazo", "Responsável", "Etapa", "Etapas da demanda", "Link do briefing", "Link dos vídeos"]),
+    ).toEqual({ title: 0, notes: 1, dueDate: 2, owner: 3, phase: 4, steps: 5, briefingUrl: 6, videosUrl: 7 });
+    expect(detectDemandMapping(["Demanda", "Briefing", "Vídeos"])).toMatchObject({ title: 0, briefingUrl: 1, videosUrl: 2, notes: -1 });
+    expect(detectDemandMapping(["Título", "Link do vídeo", "Observações"])).toMatchObject({ title: 0, videosUrl: 1, notes: 2 });
+    expect(detectDemandMapping(["Título", "Link do briefing (Drive)"])).toMatchObject({ briefingUrl: 1 });
   });
 
   it("acha o cabeçalho mesmo com linhas antes", () => {
@@ -159,6 +171,8 @@ describe("colunas", () => {
       owner: 2,
       phase: -1,
       steps: -1,
+      briefingUrl: -1,
+      videosUrl: -1,
     });
   });
 });
@@ -208,13 +222,24 @@ describe("validação das linhas", () => {
     expect(splitSteps("")).toEqual([]);
   });
 
+  it("links: vazio, http(s), www. e inválidos", () => {
+    expect(parseImportLink("", "Link do briefing")).toEqual({ url: "" });
+    expect(parseImportLink(" https://drive.google.com/x ", "Link do briefing")).toEqual({ url: "https://drive.google.com/x" });
+    expect(parseImportLink("http://exemplo.com/v?a=1", "Link dos vídeos")).toEqual({ url: "http://exemplo.com/v?a=1" });
+    expect(parseImportLink("www.frame.io/abc", "Link dos vídeos")).toEqual({ url: "https://www.frame.io/abc" });
+    expect(parseImportLink("javascript:alert(1)", "Link dos vídeos").error).toMatch(/Link dos vídeos inválido/);
+    expect(parseImportLink("ftp://x.com/a", "Link do briefing").error).toMatch(/http/);
+    expect(parseImportLink("pasta do drive", "Link do briefing").error).toMatch(/Link do briefing inválido/);
+  });
+
   it("monta as linhas com erros por linha", () => {
-    const mapping = { title: 0, notes: 1, dueDate: 2, owner: 3, phase: 4, steps: 5 };
+    const mapping = { title: 0, notes: 1, dueDate: 2, owner: 3, phase: 4, steps: 5, briefingUrl: 6, videosUrl: 7 };
     const rows = normalizeDemandRows(
       [
-        { line: 2, cells: ["Reels 1", "Gancho forte", "10/12/2026", "ana@noma.com", "Edição", "Roteiro;Gravação"] },
+        { line: 2, cells: ["Reels 1", "Gancho forte", "10/12/2026", "ana@noma.com", "Edição", "Roteiro;Gravação", "https://drive.google.com/briefing", ""] },
         { line: 3, cells: ["", "", "32/12/2026", "Carla", "Gravação", ""] },
         { line: 4, cells: ["Carrossel"] },
+        { line: 5, cells: ["Teaser", "", "", "", "", "", "briefing.docx", "https://vimeo.com/1"] },
       ],
       mapping,
       people,
@@ -230,10 +255,14 @@ describe("validação das linhas", () => {
       phaseId: "p1",
       phaseName: "Edição",
       steps: ["Roteiro", "Gravação"],
+      briefingUrl: "https://drive.google.com/briefing",
+      videosUrl: "",
       errors: [],
     });
     expect(rows[1].errors).toHaveLength(4);
     expect(rows[1].errors.join(" ")).toMatch(/Sem título.*Prazo inválido.*Carla.*Gravação/);
-    expect(rows[2]).toMatchObject({ title: "Carrossel", ownerId: "", phaseId: "", dueDate: "", steps: [], errors: [] });
+    expect(rows[2]).toMatchObject({ title: "Carrossel", ownerId: "", phaseId: "", dueDate: "", steps: [], briefingUrl: "", videosUrl: "", errors: [] });
+    expect(rows[3]).toMatchObject({ briefingUrl: "", videosUrl: "https://vimeo.com/1" });
+    expect(rows[3].errors).toEqual([expect.stringMatching(/Link do briefing inválido/)]);
   });
 });

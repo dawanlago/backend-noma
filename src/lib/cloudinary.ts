@@ -4,7 +4,7 @@ import { env } from "../config/env";
 export type CloudinaryResource = "image" | "raw";
 
 /** Pastas permitidas no Cloudinary (tudo fica dentro de "noma/"). */
-export const UPLOAD_FOLDERS = ["contatos", "empresas", "marca", "contratos", "propostas", "arquivos"] as const;
+export const UPLOAD_FOLDERS = ["contatos", "empresas", "marca", "contratos", "propostas", "arquivos", "roteiros"] as const;
 export type UploadFolder = (typeof UPLOAD_FOLDERS)[number];
 
 export function cloudinaryConfig() {

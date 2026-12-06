@@ -8,6 +8,7 @@ import { syncTask } from "../lib/googleCalendar";
 import { projectScope } from "../lib/projectAccess";
 import { currentOrgId } from "../lib/tenant";
 import {
+  DEMAND_IMPORT_LINK_LABELS,
   DEMAND_IMPORT_MAX_BYTES,
   DEMAND_IMPORT_MAX_ROWS,
   googleSheetCsvUrl,
@@ -157,6 +158,10 @@ export async function importDemands(req: Request, res: Response, next: NextFunct
         ownerId: row.ownerId ? new Types.ObjectId(row.ownerId) : req.user!._id,
         phaseId: row.phaseId ? new Types.ObjectId(row.phaseId) : undefined,
         steps: row.steps.map((text) => ({ text, done: false })),
+        // Links da planilha viram "Campos adicionados" da demanda (página da demanda e prévia do projeto).
+        customFields: (["briefingUrl", "videosUrl"] as const)
+          .filter((field) => row[field])
+          .map((field) => ({ label: DEMAND_IMPORT_LINK_LABELS[field], value: row[field] })),
         projectId: project._id,
         leadId: project.leadId,
         deliveryType: project.deliveryType || "",
