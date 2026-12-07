@@ -14,6 +14,7 @@ import {
   readXlsx,
   sanitizeMapping,
   splitHeader,
+  splitPeople,
   splitSteps,
 } from "./demandImport";
 
@@ -111,11 +112,11 @@ describe("link do Google Planilhas", () => {
       `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&gid=42`,
     );
     expect(googleSheetCsvUrl(`https://docs.google.com/spreadsheets/d/${id}/edit?usp=sharing`)).toBe(
-      `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&gid=0`,
+      `https://docs.google.com/spreadsheets/d/${id}/export?format=csv`,
     );
     expect(googleSheetCsvUrl(`https://docs.google.com/spreadsheets/d/${id}/edit?gid=7#gid=7`)).toContain("gid=7");
     expect(googleSheetCsvUrl("https://docs.google.com/spreadsheets/d/e/2PACX-abc_DEF/pubhtml")).toBe(
-      "https://docs.google.com/spreadsheets/d/e/2PACX-abc_DEF/pub?output=csv&gid=0",
+      "https://docs.google.com/spreadsheets/d/e/2PACX-abc_DEF/pub?output=csv",
     );
   });
 
@@ -252,6 +253,7 @@ describe("validação das linhas", () => {
       dueDate: "2026-12-10",
       ownerId: "u1",
       ownerName: "Ana Souza",
+      assigneeIds: [],
       phaseId: "p1",
       phaseName: "Edição",
       steps: ["Roteiro", "Gravação"],
@@ -264,5 +266,36 @@ describe("validação das linhas", () => {
     expect(rows[2]).toMatchObject({ title: "Carrossel", ownerId: "", phaseId: "", dueDate: "", steps: [], briefingUrl: "", videosUrl: "", errors: [] });
     expect(rows[3]).toMatchObject({ briefingUrl: "", videosUrl: "https://vimeo.com/1" });
     expect(rows[3].errors).toEqual([expect.stringMatching(/Link do briefing inválido/)]);
+  });
+});
+
+describe("responsáveis múltiplos e duplicadas", () => {
+  const people = [
+    { _id: "1", name: "Lai Novais", email: "lai@x.com" },
+    { _id: "2", name: "Ícaro Morbeck", email: "icaro@x.com" },
+  ];
+  const mapping = { title: 0, notes: -1, dueDate: -1, owner: 1, phase: -1, steps: -1, briefingUrl: -1, videosUrl: -1 };
+  it("separa 'Lai e Ícaro' em responsável e equipe", () => {
+    expect(splitPeople("Lai e Ícaro")).toEqual(["Lai", "Ícaro"]);
+    const [row] = normalizeDemandRows([{ line: 2, cells: ["Reels", "Lai e Ícaro"] }], mapping, people, []);
+    expect(row.errors).toEqual([]);
+    expect(row.ownerId).toBe("1");
+    expect(row.assigneeIds).toEqual(["2"]);
+  });
+  it("não cria título que já existe no projeto nem repetido na planilha", () => {
+    const rows = normalizeDemandRows(
+      [
+        { line: 2, cells: ["P01.12 - Se você é mãe", ""] },
+        { line: 3, cells: ["Nova", ""] },
+        { line: 4, cells: ["nova ", ""] },
+      ],
+      mapping,
+      people,
+      [],
+      ["P01.12 - Se voce e mae"],
+    );
+    expect(rows[0].errors[0]).toContain("Já existe");
+    expect(rows[1].errors).toEqual([]);
+    expect(rows[2].errors[0]).toContain("repetido");
   });
 });

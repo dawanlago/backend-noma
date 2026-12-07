@@ -140,7 +140,8 @@ export async function importDemands(req: Request, res: Response, next: NextFunct
     }
     const people = await orgPeople();
     const phases = project.phases.map((phase) => ({ _id: String(phase._id), name: phase.name }));
-    const normalized = normalizeDemandRows(rows, mapping, people, phases);
+    const existingTitles = (await Task.find({ projectId: project._id }).select("title").lean()).map((task) => task.title || "");
+    const normalized = normalizeDemandRows(rows, mapping, people, phases, existingTitles);
     const valid = normalized.filter((row) => !row.errors.length);
     if (body.dryRun === true) {
       res.json({ data: { rows: normalized, valid: valid.length, invalid: normalized.length - valid.length, created: 0 } });
@@ -156,6 +157,7 @@ export async function importDemands(req: Request, res: Response, next: NextFunct
         notes: row.notes,
         dueDate: row.dueDate,
         ownerId: row.ownerId ? new Types.ObjectId(row.ownerId) : req.user!._id,
+        assigneeIds: row.assigneeIds.map((id) => new Types.ObjectId(id)),
         phaseId: row.phaseId ? new Types.ObjectId(row.phaseId) : undefined,
         steps: row.steps.map((text) => ({ text, done: false })),
         // Links da planilha viram "Campos adicionados" da demanda (página da demanda e prévia do projeto).

@@ -294,12 +294,14 @@ export function googleSheetCsvUrl(input: string): string {
     return "";
   }
   if (url.protocol !== "https:" || url.hostname !== "docs.google.com") return "";
-  const gid = /^\d+$/.test(url.searchParams.get("gid") || "") ? url.searchParams.get("gid")! : /gid=(\d+)/.exec(url.hash)?.[1] || "0";
+  // Sem gid no link, o Google exporta a primeira aba (o gid dela nem sempre é 0).
+  const gid = /^\d+$/.test(url.searchParams.get("gid") || "") ? url.searchParams.get("gid")! : /gid=(\d+)/.exec(url.hash)?.[1] || "";
+  const tab = gid ? `&gid=${gid}` : "";
   const published = /^\/spreadsheets\/d\/e\/([\w-]+)/.exec(url.pathname);
-  if (published) return `https://docs.google.com/spreadsheets/d/e/${published[1]}/pub?output=csv&gid=${gid}`;
+  if (published) return `https://docs.google.com/spreadsheets/d/e/${published[1]}/pub?output=csv${tab}`;
   const id = /^\/spreadsheets\/d\/([\w-]{20,})/.exec(url.pathname)?.[1];
   if (!id) return "";
-  return `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&gid=${gid}`;
+  return `https://docs.google.com/spreadsheets/d/${id}/export?format=csv${tab}`;
 }
 
 /* ---------- Colunas ---------- */
@@ -458,6 +460,8 @@ export interface DemandImportRow {
   dueDate: string;
   ownerId: string;
   ownerName: string;
+  /** Demais responsáveis ("Lai e Ícaro" → Lai responsável, Ícaro na equipe da demanda). */
+  assigneeIds: string[];
   phaseId: string;
   phaseName: string;
   steps: string[];
@@ -466,18 +470,55 @@ export interface DemandImportRow {
   errors: string[];
 }
 
-/** Valida as linhas com o mapeamento escolhido. Responsável vazio = quem importa; etapa vazia = sem etapa. */
-export function normalizeDemandRows(rows: TableRow[], mapping: DemandImportMapping, people: ImportPerson[], phases: ImportPhase[]): DemandImportRow[] {
+/** "Lai e Ícaro", "Lai, Ícaro", "Lai / Ícaro" → ["Lai", "Ícaro"]. */
+export function splitPeople(value: string): string[] {
+  return value
+    .split(/\s*(?:[,;/&+]|\s+e\s+)\s*/i)
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .slice(0, 20);
+}
+
+/** Chave para comparar títulos (sem acento, caixa e espaços extras). */
+export function titleKey(value: string): string {
+  return fold(value).replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Valida as linhas com o mapeamento escolhido. Responsável vazio = quem importa; etapa vazia = sem etapa.
+ * Títulos que já existem no projeto (`existingTitles`) ou repetidos na planilha não são criados de novo.
+ */
+export function normalizeDemandRows(
+  rows: TableRow[],
+  mapping: DemandImportMapping,
+  people: ImportPerson[],
+  phases: ImportPhase[],
+  existingTitles: Iterable<string> = [],
+): DemandImportRow[] {
+  const existing = new Set([...existingTitles].map(titleKey));
+  const seen = new Set<string>();
   const cell = (row: TableRow, field: DemandImportField) => (mapping[field] >= 0 ? String(row.cells[mapping[field]] ?? "").trim() : "");
   return rows.map((row) => {
     const errors: string[] = [];
     const title = cell(row, "title").replace(/\s+/g, " ").slice(0, 200);
     if (!title) errors.push("Sem título");
+    const key = titleKey(title);
+    if (key && existing.has(key)) errors.push("Já existe uma demanda com este título no projeto (não será criada de novo)");
+    else if (key && seen.has(key)) errors.push("Título repetido na planilha (só a primeira linha será criada)");
+    if (key) seen.add(key);
     const due = parseImportDate(cell(row, "dueDate"));
     if (due.error) errors.push(due.error);
     const ownerText = cell(row, "owner");
-    const owner = ownerText ? matchPerson(ownerText, people) : null;
-    if (ownerText && !owner) errors.push(`Responsável não encontrado: "${ownerText}"`);
+    // Nome completo primeiro (pode conter " e "); senão, vários nomes separados.
+    const whole = ownerText ? matchPerson(ownerText, people) : null;
+    const names = whole ? [] : splitPeople(ownerText);
+    const found: ImportPerson[] = whole ? [whole] : [];
+    for (const name of names) {
+      const person = matchPerson(name, people);
+      if (!person) errors.push(`Responsável não encontrado: "${name}"`);
+      else if (!found.some((item) => item._id === person._id)) found.push(person);
+    }
+    const owner = found[0] || null;
     const phaseText = cell(row, "phase");
     const phase = phaseText ? matchPhase(phaseText, phases) : null;
     if (phaseText && !phase) errors.push(`Etapa não existe no projeto: "${phaseText}"`);
@@ -491,7 +532,8 @@ export function normalizeDemandRows(rows: TableRow[], mapping: DemandImportMappi
       notes: cell(row, "notes").slice(0, 5000),
       dueDate: due.date,
       ownerId: owner?._id || "",
-      ownerName: owner?.name || "",
+      ownerName: found.map((person) => person.name).join(", "),
+      assigneeIds: found.slice(1).map((person) => person._id),
       phaseId: phase?._id || "",
       phaseName: phase?.name || "",
       steps: splitSteps(cell(row, "steps")),
