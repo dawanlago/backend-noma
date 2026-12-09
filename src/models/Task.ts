@@ -1,5 +1,6 @@
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
 import { tenantPlugin } from "../lib/tenant";
+import { FileEntrySchema, type IFileEntry } from "./fileEntry";
 
 export type TaskStatus = "todo" | "doing" | "done";
 
@@ -20,6 +21,9 @@ export interface ITaskStep {
   doneAt?: Date;
   doneBy?: Types.ObjectId;
   doneByName?: string;
+  /** Pessoa responsável pela etapa (mencionada) e prazo da etapa (YYYY-MM-DD). */
+  assigneeId?: Types.ObjectId;
+  dueDate?: string;
 }
 
 /**
@@ -66,11 +70,15 @@ export interface ITask extends Document {
   adjustmentRounds: number;
   customFields: { label: string; value: string }[];
   attachments: { name: string; url: string }[];
+  /** Arquivos enviados e links (Google Apresentações, Drive...) da demanda. */
+  files: Types.DocumentArray<IFileEntry & Types.Subdocument>;
   useStandardCard: boolean;
   /** Roteiro ligado à demanda (ferramenta Roteiros). */
   scriptId?: Types.ObjectId;
   /** Demanda salva como modelo: aparece em "Usar modelo" ao criar demandas nos projetos. */
   isTemplate: boolean;
+  /** Etiquetas personalizáveis (TaskLabel) da demanda. */
+  labelIds: Types.ObjectId[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -88,6 +96,8 @@ const StepSchema = new Schema<ITaskStep>({
   doneAt: { type: Date },
   doneBy: { type: Schema.Types.ObjectId, ref: "User" },
   doneByName: { type: String, trim: true, default: "" },
+  assigneeId: { type: Schema.Types.ObjectId, ref: "User" },
+  dueDate: { type: String, trim: true, default: "", match: /^(\d{4}-\d{2}-\d{2})?$/ },
 });
 
 const TaskSchema = new Schema<ITask>(
@@ -123,9 +133,11 @@ const TaskSchema = new Schema<ITask>(
       type: [new Schema({ name: { type: String, trim: true, required: true }, url: { type: String, trim: true, default: "" } }, { _id: false })],
       default: [],
     },
+    files: { type: [FileEntrySchema], default: [] },
     useStandardCard: { type: Boolean, default: true },
     scriptId: { type: Schema.Types.ObjectId, ref: "ToolDocument" },
     isTemplate: { type: Boolean, default: false },
+    labelIds: { type: [{ type: Schema.Types.ObjectId, ref: "TaskLabel" }], default: [] },
   },
   { timestamps: true },
 );
@@ -141,6 +153,7 @@ TaskSchema.index({ ownerId: 1, done: 1, dueDate: 1 });
 TaskSchema.index({ leadId: 1 });
 TaskSchema.index({ assigneeIds: 1, done: 1 });
 TaskSchema.index({ projectId: 1, phaseId: 1 });
+TaskSchema.index({ "steps.assigneeId": 1 });
 
 TaskSchema.plugin(tenantPlugin);
 

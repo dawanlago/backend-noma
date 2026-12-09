@@ -4,6 +4,10 @@ import { hasModule } from "../lib/permissions";
 import { ownerScope, recordScope, useModuleScope, withOwnerNames } from "../lib/ownership";
 import { TOOL_MODULES, type ToolKey } from "../types";
 import { removeProposalShare, shareSummaries } from "./proposalLink.controller";
+import { removeScriptShare, scriptListMeta } from "./scriptLink.controller";
+
+/** Campos de `data` que a listagem de roteiros traz (vínculos), sem as cenas. */
+const SCRIPT_LIST_FIELDS = "-data.scenes -data.notes -data.format";
 
 const TOOLS: ToolKey[] = ["proposal", "contract", "budget", "briefing", "script"];
 
@@ -30,10 +34,16 @@ export async function listToolDocuments(req: Request, res: Response, next: NextF
     const briefingId = tool === "script" && typeof req.query.briefingId === "string" ? req.query.briefingId : "";
     const byBriefing = /^[a-f0-9]{24}$/.test(briefingId) ? { "data.briefingId": briefingId } : {};
     const docs = await ToolDocument.find({ tool, ...ownerScope(req), ...byBriefing })
-      .select("-data")
+      .select(tool === "script" ? SCRIPT_LIST_FIELDS : "-data")
       .sort({ updatedAt: -1 })
       .lean();
     const withNames = await withOwnerNames(docs);
+    if (tool === "script") {
+      // Roteiros levam os vínculos (cliente, projeto, demanda) com os nomes atuais e se há link público.
+      const meta = await scriptListMeta(docs);
+      res.json({ data: withNames.map(({ data, ...doc }) => ({ ...doc, links: meta.get(String(doc._id)) || null })) });
+      return;
+    }
     if (tool !== "proposal") {
       res.json({ data: withNames });
       return;
@@ -130,6 +140,7 @@ export async function deleteToolDocument(req: Request, res: Response, next: Next
       return;
     }
     if (tool === "proposal") await removeProposalShare(doc._id);
+    if (tool === "script") await removeScriptShare(doc._id);
     res.status(204).send();
   } catch (error) {
     next(error);

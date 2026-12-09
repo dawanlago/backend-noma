@@ -56,7 +56,9 @@ export async function updatePrefs(req: Request, res: Response, next: NextFunctio
     const set: Record<string, unknown> = {};
     if (req.body?.reminderMinutes !== undefined) set["notificationPrefs.reminderMinutes"] = Math.min(10080, Math.max(0, Math.round(Number(req.body.reminderMinutes) || 0)));
     if (typeof req.body?.emailReminders === "boolean") set["notificationPrefs.emailReminders"] = req.body.emailReminders;
-    if (typeof req.body?.dailyDigest === "boolean") set["notificationPrefs.dailyDigest"] = req.body.dailyDigest;
+    for (const key of ["dailyDigest", "notesActivity", "spaceChat", "mentions", "demandCompleted"] as const) {
+      if (typeof req.body?.[key] === "boolean") set[`notificationPrefs.${key}`] = req.body[key];
+    }
     const user = await User.findByIdAndUpdate(req.user!._id, { $set: set }, { new: true }).lean();
     res.json({ data: user?.notificationPrefs });
   } catch (error) {

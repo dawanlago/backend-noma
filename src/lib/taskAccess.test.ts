@@ -1,7 +1,7 @@
 import type { Request } from "express";
 import { Types } from "mongoose";
 import { describe, expect, it } from "vitest";
-import { addedMembers, memberFilter, normalizeAssignees, taskListScope, taskRecordScope, withMembers } from "./taskAccess";
+import { addedMembers, memberFilter, memberOrStepFilter, normalizeAssignees, taskListScope, taskRecordScope, withMembers } from "./taskAccess";
 
 const adminId = new Types.ObjectId();
 const sellerId = new Types.ObjectId();
@@ -13,18 +13,18 @@ function request(role: string, userId: Types.ObjectId, query: Record<string, unk
 
 describe("escopo das atividades com membros", () => {
   it("usuário comum vê as atividades em que é responsável ou membro", () => {
-    expect(taskListScope(request("seller", sellerId))).toEqual({ $or: [{ ownerId: sellerId }, { assigneeIds: sellerId }] });
-    expect(taskRecordScope(request("seller", sellerId))).toEqual({ $or: [{ ownerId: sellerId }, { assigneeIds: sellerId }] });
+    expect(taskListScope(request("seller", sellerId))).toEqual({ $or: [{ ownerId: sellerId }, { assigneeIds: sellerId }, { "steps.assigneeId": sellerId }] });
+    expect(taskRecordScope(request("seller", sellerId))).toEqual({ $or: [{ ownerId: sellerId }, { assigneeIds: sellerId }, { "steps.assigneeId": sellerId }] });
   });
 
   it("usuário comum não consegue ver as de outra pessoa pelo filtro", () => {
-    expect(taskListScope(request("seller", sellerId, { ownerId: String(otherId) }))).toEqual(memberFilter(sellerId));
+    expect(taskListScope(request("seller", sellerId, { ownerId: String(otherId) }))).toEqual(memberOrStepFilter(sellerId));
   });
 
   it("admin vê tudo e o filtro por pessoa inclui onde ela é membro", () => {
     expect(taskListScope(request("admin", adminId))).toEqual({});
     expect(taskRecordScope(request("admin", adminId))).toEqual({});
-    expect(taskListScope(request("admin", adminId, { ownerId: String(sellerId) }))).toEqual(memberFilter(String(sellerId)));
+    expect(taskListScope(request("admin", adminId, { ownerId: String(sellerId) }))).toEqual(memberOrStepFilter(String(sellerId)));
   });
 
   it("withMembers preserva o resto do escopo", () => {

@@ -2,6 +2,8 @@ import { Schema, models, model, type Document, type Model, type Types } from "mo
 import { tenantPlugin } from "../lib/tenant";
 import { DURATION_UNITS, PROJECT_KINDS, computeEndDate, type DurationUnit, type ProjectKind } from "../lib/projectDuration";
 import { RECURRENCES, type Recurrence } from "../lib/projectBoard";
+import { FileEntrySchema, type IFileEntry } from "./fileEntry";
+import { PROJECT_SECTIONS, type ProjectSection } from "../lib/projectMemberAccess";
 
 export const PROJECT_STATUSES = ["planejamento", "em_andamento", "pausado", "concluido", "cancelado"] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
@@ -65,6 +67,16 @@ export interface IProject extends Document {
   /** Cartão oculto do quadro (ex.: cartão usado só como modelo). Continua na lista e no link. */
   hiddenFromBoard: boolean;
   completedAt?: Date;
+  /** Espaço de notas que recebe "✅ fulano concluiu..." (vazio = Espaço Produção; `completionSpaceOff` = não avisar). */
+  completionSpaceId?: Types.ObjectId;
+  completionSpaceOff?: boolean;
+  /** Arquivos enviados e links (Google Apresentações, Drive...) do projeto. */
+  files: Types.DocumentArray<IFileEntry & Types.Subdocument>;
+  /**
+   * O que cada pessoa da equipe enxerga no projeto (lib/projectMemberAccess).
+   * Sem entrada = tudo (comportamento padrão). Responsável, supervisão e admins sempre veem tudo.
+   */
+  memberAccess: { userId: Types.ObjectId; sections: ProjectSection[] }[];
   orgId?: Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
@@ -109,6 +121,21 @@ const ProjectSchema = new Schema<IProject>(
     format: { type: String, trim: true, default: "" },
     hiddenFromBoard: { type: Boolean, default: false },
     completedAt: { type: Date },
+    completionSpaceId: { type: Schema.Types.ObjectId, ref: "NoteSpace" },
+    completionSpaceOff: { type: Boolean, default: false },
+    files: { type: [FileEntrySchema], default: [] },
+    memberAccess: {
+      type: [
+        new Schema(
+          {
+            userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+            sections: { type: [{ type: String, enum: PROJECT_SECTIONS }], default: [] },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
+    },
   },
   { timestamps: true },
 );

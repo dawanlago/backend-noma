@@ -4,6 +4,7 @@ import Organization from "../models/Organization";
 import { deactivateEmptyDuplicates, ensurePrimaryOrganization, migrateToOrganizations } from "./organizations";
 import { migrateDealsAndProducts } from "./dealMigrations";
 import { migrateContacts } from "./contactMigrations";
+import { migrateLeadContacts } from "./leadContacts";
 import { migrateNoteShares } from "./noteMigrations";
 import { seedAdminUser } from "./seedAdmin";
 import { runWithOrg } from "./tenant";
@@ -48,6 +49,10 @@ export function bootstrapApp() {
       // Contatos de antes: telefone normalizado (duplicados) e lista de empresas vinculadas.
       for (const org of [primary, ...others]) {
         await runWithOrg(org._id, migrateContacts).catch((error) => console.error("[migracao:contact-links-v1]", error));
+      }
+      // Negociações de antes: o contato único vira a lista de contatos (vários por negociação).
+      for (const org of [primary, ...others]) {
+        await runWithOrg(org._id, migrateLeadContacts).catch((error) => console.error("[migracao:lead-contacts-v1]", error));
       }
       // Anotações compartilhadas de antes: viram "só visualizar".
       for (const org of [primary, ...others]) {

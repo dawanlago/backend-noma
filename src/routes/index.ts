@@ -65,6 +65,7 @@ import {
   deleteTask,
   deleteTaskComment,
   deleteTaskStep,
+  reorderTaskSteps,
   getTask,
   listTasks,
   updateTask,
@@ -78,6 +79,7 @@ import {
   getNote,
   listGroups,
   listNotes,
+  listRelatedNotes,
   listTodayNotes,
   moveNote,
   searchNoteLeads,
@@ -88,6 +90,7 @@ import {
 } from "../controllers/note.controller";
 import { dismissNoteDemand, extractNoteDemands, noteDemandsAiAvailable, registerNoteDemand } from "../controllers/noteDemand.controller";
 import { createSpace, deleteSpace, listSpaces, updateSpace } from "../controllers/noteSpace.controller";
+import { deleteMessage, getCompletionSpace, listMessages, postMessage, setCompletionSpace } from "../controllers/spaceMessage.controller";
 import { createTemplate, deleteTemplate, listTemplates, updateTemplate } from "../controllers/checklistTemplate.controller";
 import {
   createForm,
@@ -110,6 +113,7 @@ import {
 import { listContactFormResponses, listLeadFormResponses } from "../controllers/formHistory.controller";
 import { deleteFile, listFiles, registerFile, updateFile } from "../controllers/file.controller";
 import { signUpload } from "../controllers/upload.controller";
+import { openFileUrl, taskFiles } from "../controllers/entryFiles.controller";
 import {
   createContractTemplate,
   deleteContractTemplate,
@@ -156,6 +160,14 @@ import {
   acceptPublicProposal,
 } from "../controllers/proposalLink.controller";
 import {
+  createScriptShare,
+  disableScriptShare,
+  getPublicScript,
+  getScriptShare,
+  updateScriptShare,
+} from "../controllers/scriptLink.controller";
+import ScriptLink from "../models/ScriptLink";
+import {
   createDistribution,
   createWithdrawal,
   deleteMovement,
@@ -187,6 +199,7 @@ import * as automationRoutes from "./automation";
 import * as mediaRoutes from "./media";
 import * as projectRoutes from "./projects";
 import * as myDashboardRoutes from "./myDashboard";
+import * as planningRoutes from "./planning";
 
 const router = Router();
 
@@ -212,6 +225,8 @@ router.get("/public/proposals/:token", publicOrg(ProposalLink as never, "token",
 router.post("/public/proposals/:token/views", publicOrg(ProposalLink as never, "token", "token"), startProposalView);
 router.post("/public/proposals/:token/views/:viewId", publicOrg(ProposalLink as never, "token", "token"), beaconBody, heartbeatProposalView);
 router.post("/public/proposals/:token/accept", publicOrg(ProposalLink as never, "token", "token"), acceptPublicProposal);
+// Link público do roteiro (somente leitura, sempre a versão salva mais recente).
+router.get("/public/scripts/:token", publicOrg(ScriptLink as never, "token", "token"), getPublicScript);
 
 router.get("/google/callback", googleCallback);
 
@@ -237,6 +252,7 @@ router.use(mediaRoutes.privateRouter);
 router.use(projectRoutes.privateRouter);
 router.use(timeRoutes.privateRouter);
 router.use(myDashboardRoutes.privateRouter);
+router.use(planningRoutes.privateRouter);
 
 // Assistente (Claude): consulta CRM, agenda, propostas, contatos e financeiro conforme o acesso de cada um.
 router.post("/assistant/chat", chatWithAssistant);
@@ -361,6 +377,10 @@ router.get("/tasks/:id", getTask);
 router.post("/tasks/:id/comments", addTaskComment);
 router.delete("/tasks/:id/comments/:commentId", deleteTaskComment);
 router.post("/tasks/:id/steps", addTaskStep);
+router.patch("/tasks/:id/steps/order", reorderTaskSteps);
+router.post("/tasks/:id/files", taskFiles.add);
+router.patch("/tasks/:id/files/:fileId", taskFiles.rename);
+router.delete("/tasks/:id/files/:fileId", taskFiles.remove);
 router.patch("/tasks/:id/steps/:stepId", updateTaskStep);
 router.delete("/tasks/:id/steps/:stepId", deleteTaskStep);
 router.patch("/tasks/:id", updateTask);
@@ -370,6 +390,7 @@ const notesAccess = requireModule("anotacoes");
 router.get("/notes", notesAccess, listNotes);
 router.post("/notes", notesAccess, createNote);
 router.get("/notes/today", notesAccess, listTodayNotes);
+router.get("/notes/related", notesAccess, listRelatedNotes);
 router.get("/notes/leads", notesAccess, searchNoteLeads);
 router.patch("/notes/:id", notesAccess, updateNote);
 router.delete("/notes/:id", notesAccess, deleteNote);
@@ -385,6 +406,12 @@ router.get("/note-spaces", notesAccess, listSpaces);
 router.post("/note-spaces", notesAccess, createSpace);
 router.patch("/note-spaces/:id", notesAccess, updateSpace);
 router.delete("/note-spaces/:id", notesAccess, deleteSpace);
+// Conversa do espaço (mensagens curtas, sem título) e espaço que recebe as conclusões de demandas do projeto.
+router.get("/note-spaces/:id/messages", notesAccess, listMessages);
+router.post("/note-spaces/:id/messages", notesAccess, postMessage);
+router.delete("/note-spaces/:id/messages/:messageId", notesAccess, deleteMessage);
+router.get("/projects/:id/completion-space", requireModule("projetos"), getCompletionSpace);
+router.put("/projects/:id/completion-space", requireModule("projetos"), setCompletionSpace);
 router.get("/checklist-templates", notesAccess, listTemplates);
 router.post("/checklist-templates", notesAccess, createTemplate);
 router.patch("/checklist-templates/:id", notesAccess, updateTemplate);
@@ -440,6 +467,10 @@ router.post("/tools/:tool/documents/:id/duplicate", duplicateToolDocument);
 router.get("/tools/proposal/documents/:id/share", getProposalShare);
 router.post("/tools/proposal/documents/:id/share", createProposalShare);
 router.delete("/tools/proposal/documents/:id/share", disableProposalShare);
+router.get("/tools/script/documents/:id/share", getScriptShare);
+router.post("/tools/script/documents/:id/share", createScriptShare);
+router.patch("/tools/script/documents/:id/share", updateScriptShare);
+router.delete("/tools/script/documents/:id/share", disableScriptShare);
 
 const contractsAccess = requireModule("contratos");
 router.get("/contract-templates", requireModule("contratos", "configuracoes"), listContractTemplates);
@@ -448,6 +479,8 @@ router.patch("/contract-templates/:id", settingsAccess, updateContractTemplate);
 router.delete("/contract-templates/:id", settingsAccess, deleteContractTemplate);
 
 router.post("/uploads/sign", signUpload);
+// Abrir arquivos do Cloudinary por link assinado (PDFs bloqueados na entrega direta).
+router.get("/files/open-url", openFileUrl);
 router.get("/files", contractsAccess, listFiles);
 router.post("/files", contractsAccess, registerFile);
 router.patch("/files/:id", contractsAccess, updateFile);

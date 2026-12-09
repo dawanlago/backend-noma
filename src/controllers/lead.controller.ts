@@ -10,6 +10,7 @@ import OptionItem from "../models/OptionItem";
 import Task from "../models/Task";
 import User from "../models/User";
 import { firstOpenStage, firstStageOfKind } from "../lib/funnels";
+import { leadContactIds, leadsWithContact, nextLeadContacts } from "../lib/leadContacts";
 import { ownerScope, recordScope } from "../lib/ownership";
 import type { LeadStatus } from "../types";
 
@@ -76,14 +77,24 @@ function applyBody(lead: ILead, body: Record<string, unknown>) {
   if (Array.isArray(body.labelIds)) {
     lead.labelIds = [...new Set(body.labelIds.map(String))].map(objectIdOrNull).filter((id): id is Types.ObjectId => Boolean(id));
   }
-  if (body.contactId !== undefined) lead.contactId = objectIdOrNull(body.contactId) || undefined;
+  // Vários contatos: `contactIds` (o primeiro é o principal) e/ou `contactId` (só o principal).
+  const contactIds = nextLeadContacts(leadContactIds(lead), body);
+  if (contactIds && contactIds.join() !== leadContactIds(lead).join()) {
+    lead.contactIds = contactIds.map((id) => new Types.ObjectId(id));
+    lead.contactId = lead.contactIds[0];
+  }
   if (body.companyId !== undefined) lead.companyId = objectIdOrNull(body.companyId) || undefined;
 }
 
 /** Atualiza os nomes copiados do contato/empresa e herda a empresa do contato. */
 async function syncRelations(lead: ILead) {
-  const contact = lead.contactId ? await Contact.findById(lead.contactId).select("name companyId").lean() : null;
-  if (!contact) lead.contactId = undefined;
+  // Só ficam os contatos que existem (na ordem enviada); o primeiro é o principal.
+  const ids = leadContactIds(lead);
+  const found = ids.length ? await Contact.find({ _id: { $in: ids } }).select("name companyId").lean() : [];
+  const existing = ids.filter((id) => found.some((item) => String(item._id) === id));
+  if (existing.join() !== (lead.contactIds || []).map(String).join()) lead.contactIds = existing.map((id) => new Types.ObjectId(id));
+  const contact = found.find((item) => String(item._id) === existing[0]) || null;
+  lead.contactId = contact?._id;
   if (contact && !lead.companyId && contact.companyId) lead.companyId = contact.companyId;
   const company = lead.companyId ? await Company.findById(lead.companyId).select("name").lean() : null;
   if (!company) lead.companyId = undefined;
@@ -179,10 +190,13 @@ async function respond(res: Response, lead: ILead, status = 200) {
 export async function listLeads(req: Request, res: Response, next: NextFunction) {
   try {
     const filter: Record<string, unknown> = { ...ownerScope(req) };
-    for (const key of ["funnelId", "contactId", "companyId"]) {
+    for (const key of ["funnelId", "companyId"]) {
       const id = objectIdOrNull(req.query[key]);
       if (id) filter[key] = id;
     }
+    // Contato: negociações em que ele é o principal ou um dos contatos.
+    const contactId = objectIdOrNull(req.query.contactId);
+    if (contactId) Object.assign(filter, leadsWithContact(contactId));
     if (typeof req.query.status === "string" && ["open", "won", "lost"].includes(req.query.status)) {
       filter.status = req.query.status;
     }
@@ -237,7 +251,7 @@ export async function updateLead(req: Request, res: Response, next: NextFunction
     if (!lead) return notFound(res);
     const wasLost = lead.status === "lost";
     applyBody(lead, req.body);
-    if (lead.isModified("contactId") || lead.isModified("companyId") || !lead.name) await syncRelations(lead);
+    if (lead.isModified("contactId") || lead.isModified("contactIds") || lead.isModified("companyId") || !lead.name) await syncRelations(lead);
     const ownerError = await changeOwner(req, lead);
     if (ownerError) {
       res.status(ownerError.status).json({ error: ownerError.error });

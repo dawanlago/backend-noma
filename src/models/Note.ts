@@ -1,5 +1,6 @@
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
 import { tenantPlugin } from "../lib/tenant";
+import type { RefType } from "../lib/noteRefs";
 
 export type NotePermission = "view" | "edit";
 
@@ -80,6 +81,8 @@ export interface INote extends Document {
   review: INoteReview;
   links: INoteLinks;
   attachments: INoteAttachment[];
+  /** Registros mencionados com "@" no texto (lidos do Markdown ao salvar; ver lib/noteRefs). */
+  refs: { type: RefType; id: Types.ObjectId }[];
   title: string;
   /** Markdown (as anotações antigas em texto puro abrem como Markdown). */
   content: string;
@@ -134,6 +137,10 @@ const NoteSchema = new Schema<INote>(
       type: [new Schema<INoteAttachment>({ name: { type: String, trim: true, default: "" }, url: { type: String, trim: true, default: "" } }, { _id: false })],
       default: [],
     },
+    refs: {
+      type: [new Schema({ type: { type: String, required: true }, id: { type: Schema.Types.ObjectId, required: true } }, { _id: false })],
+      default: [],
+    },
     title: { type: String, trim: true, default: "Sem título" },
     content: { type: String, default: "" },
     rev: { type: Number, default: 0 },
@@ -180,6 +187,9 @@ NoteSchema.index({ spaceId: 1, shared: 1, createdAt: -1 });
 NoteSchema.index({ kind: 1, createdAt: -1 });
 NoteSchema.index({ "links.taskIds": 1 });
 NoteSchema.index({ "links.leadIds": 1 });
+NoteSchema.index({ "refs.id": 1 });
+NoteSchema.index({ "links.contactId": 1 });
+NoteSchema.index({ "links.projectId": 1 });
 
 NoteSchema.plugin(tenantPlugin);
 

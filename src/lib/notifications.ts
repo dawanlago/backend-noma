@@ -11,7 +11,12 @@ export interface NotifyInput {
   link?: string;
   /** Também manda por e-mail (respeita quem não tem e-mail). */
   email?: boolean;
+  /** Preferência que a pessoa pode desligar (Lembretes e avisos): quem desligou não recebe. */
+  pref?: NotifyPref;
 }
+
+/** Tipos de aviso que cada pessoa liga/desliga em "Lembretes e avisos". */
+export type NotifyPref = "notesActivity" | "spaceChat" | "mentions" | "demandCompleted";
 
 /**
  * Cria avisos para os usuários (na empresa atual). Nunca derruba a ação que gerou o aviso:
@@ -20,8 +25,15 @@ export interface NotifyInput {
 export async function notify(userIds: (Types.ObjectId | string | undefined | null)[], input: NotifyInput) {
   try {
     if (!currentOrgId()) return;
-    const ids = [...new Set(userIds.filter(Boolean).map(String))];
+    let ids = [...new Set(userIds.filter(Boolean).map(String))];
     if (!ids.length) return;
+    if (input.pref) {
+      // Sem a chave (contas antigas) vale ligado.
+      const muted = await User.find({ _id: { $in: ids }, [`notificationPrefs.${input.pref}`]: false }).select("_id").lean();
+      const off = new Set(muted.map((user) => String(user._id)));
+      ids = ids.filter((id) => !off.has(id));
+      if (!ids.length) return;
+    }
     await Notification.insertMany(ids.map((userId) => ({ userId, type: input.type, title: input.title, body: input.body || "", link: input.link || "" })));
     if (input.email && emailConfigured()) {
       const users = await User.find({ _id: { $in: ids }, isActive: true }).select("email").lean();

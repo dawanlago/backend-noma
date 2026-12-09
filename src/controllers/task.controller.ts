@@ -5,24 +5,43 @@ import Task, { type ITask } from "../models/Task";
 import Project from "../models/Project";
 import User from "../models/User";
 import { notify } from "../lib/notifications";
+import { onDemandCompleted } from "../lib/demandCompletion";
 import { projectScope } from "../lib/projectAccess";
 import { recordScope } from "../lib/ownership";
 import { removeEvent, syncTask } from "../lib/googleCalendar";
 import { acrossOrgs, currentOrgId } from "../lib/tenant";
-import { MAX_STEPS, applyDemandFields, applyStepChange, stepText } from "../lib/taskFields";
+import { MAX_STEPS, applyDemandFields, applyStepChange, reorderSteps, stepText } from "../lib/taskFields";
+import { stripTaskDocuments } from "../lib/projectMemberAccess";
+import { attachmentsToFiles } from "../lib/fileEntries";
+import { cloudinaryConfig } from "../lib/cloudinary";
 import {
   decorateTasks,
   findAccessibleTask,
   normalizeAssignees,
   notifyNewMembers,
+  memberOrStepFilter,
   taskLink,
   taskListScope,
   taskRecordScope,
+  taskSections,
 } from "../lib/taskAccess";
+import { projectSections } from "../lib/projectAccess";
 
 /** Quem vê todas as atividades da empresa (admin ou equivalente). */
 function seesAllTasks(req: Request) {
   return Object.keys(taskRecordScope(req)).length === 0;
+}
+
+/** Pessoa ativa da empresa atual (responsável por uma etapa). */
+async function validOrgUserId(value: unknown) {
+  if (typeof value !== "string" || !isValidObjectId(value)) return undefined;
+  const orgId = currentOrgId();
+  const exists = await User.exists({
+    _id: value,
+    isActive: { $ne: false },
+    ...(orgId ? { $or: [{ "memberships.orgId": new Types.ObjectId(orgId) }, { isSuperAdmin: true }] } : {}),
+  });
+  return exists ? new Types.ObjectId(value) : undefined;
 }
 
 async function validUserId(value: unknown) {
@@ -93,11 +112,13 @@ export async function listTasks(req: Request, res: Response, next: NextFunction)
     if (typeof req.query.projectId === "string" && isValidObjectId(req.query.projectId)) {
       // Demandas do projeto: de qualquer responsável, para quem acessa o projeto.
       filter = { projectId: req.query.projectId };
-      const project = await Project.exists({ _id: req.query.projectId, ...projectScope(req) });
+      const project = await Project.findOne({ _id: req.query.projectId, ...projectScope(req) }).select("ownerId supervisorId memberAccess").lean();
       if (!project) {
         res.json({ data: [] });
         return;
       }
+      // Equipe com "só as suas demandas".
+      if (!projectSections(req, project).includes("demandas")) filter = { ...filter, ...memberOrStepFilter(req.user!._id) };
     }
     if (req.query.status === "pending") filter.done = false;
     if (req.query.status === "done") filter.done = true;
@@ -155,8 +176,18 @@ export async function getTask(req: Request, res: Response, next: NextFunction) {
       res.status(404).json({ error: "Atividade não encontrada." });
       return;
     }
+    // Anexos antigos ({ nome, link }) passam para "Arquivos" (uma vez só).
+    if (task.attachments?.length) {
+      for (const file of attachmentsToFiles(task.attachments, cloudinaryConfig()?.cloudName)) {
+        task.files.push({ ...file, uploadedByName: "", createdAt: task.updatedAt || new Date() });
+      }
+      task.set("attachments", []);
+      await task.save();
+    }
     const [data] = await present([task.toObject()], true);
-    res.json({ data });
+    // Equipe sem "Documentos e arquivos" no projeto: a demanda vem sem arquivos/anexos/roteiro.
+    const sections = await taskSections(req, task);
+    res.json({ data: sections.includes("documentos") ? data : stripTaskDocuments(data as unknown as Record<string, unknown>) });
   } catch (error) {
     next(error);
   }
@@ -202,6 +233,7 @@ export async function updateTask(req: Request, res: Response, next: NextFunction
     }
     const previousOwner = String(task.ownerId);
     const previousMembers = [task.ownerId, ...task.assigneeIds].map(String);
+    const wasDone = task.done;
     await applyBody(req, task, (req.body || {}) as Record<string, unknown>);
     // Quem passou a própria atividade para outra pessoa continua com acesso.
     if (String(task.ownerId) !== previousOwner && previousOwner === String(req.user!._id)) keepActorAccess(req, task);
@@ -216,6 +248,8 @@ export async function updateTask(req: Request, res: Response, next: NextFunction
     await notifyNewMembers(req, task, previousMembers);
     // Atividade concluída numa negociação conta como último contato.
     if (completed && task.done && task.leadId) await Lead.updateOne({ _id: task.leadId }, { $set: { lastContactAt: new Date() } }, { timestamps: false });
+    // Demanda de projeto concluída: avisa a equipe e posta no espaço de avisos do projeto.
+    if (!wasDone && task.done) await onDemandCompleted(req, task);
     const [data] = await present([task.toObject()], true);
     res.json({ data });
   } catch (error) {
@@ -326,12 +360,35 @@ export async function updateTaskStep(req: Request, res: Response, next: NextFunc
       res.status(404).json({ error: "Etapa não encontrada." });
       return;
     }
-    const error = applyStepChange(step, (req.body || {}) as Record<string, unknown>, { _id: req.user!._id, name: req.user!.name });
+    const body = (req.body || {}) as Record<string, unknown>;
+    const error = applyStepChange(step, body, { _id: req.user!._id, name: req.user!.name });
     if (error) {
       res.status(400).json({ error });
       return;
     }
+    const previousAssignee = step.assigneeId ? String(step.assigneeId) : "";
+    if (body.assigneeId !== undefined) {
+      if (body.assigneeId === null || body.assigneeId === "") step.assigneeId = undefined;
+      else {
+        const assigneeId = await validOrgUserId(body.assigneeId);
+        if (!assigneeId) {
+          res.status(400).json({ error: "Pessoa não encontrada." });
+          return;
+        }
+        step.assigneeId = assigneeId;
+      }
+    }
     await task.save();
+    const assignee = step.assigneeId ? String(step.assigneeId) : "";
+    if (assignee && assignee !== previousAssignee && assignee !== String(req.user!._id)) {
+      await notify([assignee], {
+        type: "task_step",
+        title: `Etapa para você: ${step.text}`,
+        body: `Demanda "${task.title}"${step.dueDate ? ` · prazo ${step.dueDate.split("-").reverse().join("/")}` : ""} · por ${req.user!.name}.`,
+        link: taskLink(task),
+        pref: "mentions",
+      });
+    }
     const [data] = await present([task.toObject()], true);
     res.json({ data });
   } catch (error) {
@@ -349,6 +406,28 @@ export async function deleteTaskStep(req: Request, res: Response, next: NextFunc
       return;
     }
     step.deleteOne();
+    await task.save();
+    const [data] = await present([task.toObject()], true);
+    res.json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** PATCH /tasks/:id/steps/order { ids } — nova ordem das etapas (arrastar). */
+export async function reorderTaskSteps(req: Request, res: Response, next: NextFunction) {
+  try {
+    const task = await findAccessibleTask(req, String(req.params.id));
+    if (!task) {
+      res.status(404).json({ error: "Atividade não encontrada." });
+      return;
+    }
+    const ordered = reorderSteps(task.steps.map((step) => step.toObject()), req.body?.ids);
+    if (!ordered) {
+      res.status(400).json({ error: "Envie a lista de etapas na nova ordem." });
+      return;
+    }
+    task.set("steps", ordered);
     await task.save();
     const [data] = await present([task.toObject()], true);
     res.json({ data });

@@ -4,7 +4,9 @@ import {
   detectDemandMapping,
   excelSerialToDate,
   googleSheetCsvUrl,
+  importedTaskFields,
   matchPerson,
+  matchTemplate,
   matchPhase,
   normalizeDemandRows,
   parseCsv,
@@ -16,6 +18,7 @@ import {
   splitHeader,
   splitPeople,
   splitSteps,
+  type ImportTemplate,
 } from "./demandImport";
 
 /** Zip mínimo (deflate) para montar um .xlsx de teste. */
@@ -139,6 +142,8 @@ describe("colunas", () => {
       steps: 5,
       briefingUrl: -1,
       videosUrl: -1,
+      finalUrl: -1,
+      template: -1,
     });
     expect(detectDemandMapping(["Fase do projeto", "Nome da demanda", "E-mail", "Checklist"])).toMatchObject({ phase: 0, title: 1, owner: 2, steps: 3 });
     expect(detectDemandMapping(["Coisa", "Outra"]).title).toBe(-1);
@@ -147,7 +152,7 @@ describe("colunas", () => {
   it("reconhece as colunas de links (modelo e variações) sem confundir com a descrição", () => {
     expect(
       detectDemandMapping(["Título", "Descrição", "Prazo", "Responsável", "Etapa", "Etapas da demanda", "Link do briefing", "Link dos vídeos"]),
-    ).toEqual({ title: 0, notes: 1, dueDate: 2, owner: 3, phase: 4, steps: 5, briefingUrl: 6, videosUrl: 7 });
+    ).toEqual({ title: 0, notes: 1, dueDate: 2, owner: 3, phase: 4, steps: 5, briefingUrl: 6, videosUrl: 7, finalUrl: -1, template: -1 });
     expect(detectDemandMapping(["Demanda", "Briefing", "Vídeos"])).toMatchObject({ title: 0, briefingUrl: 1, videosUrl: 2, notes: -1 });
     expect(detectDemandMapping(["Título", "Link do vídeo", "Observações"])).toMatchObject({ title: 0, videosUrl: 1, notes: 2 });
     expect(detectDemandMapping(["Título", "Link do briefing (Drive)"])).toMatchObject({ briefingUrl: 1 });
@@ -174,6 +179,8 @@ describe("colunas", () => {
       steps: -1,
       briefingUrl: -1,
       videosUrl: -1,
+      finalUrl: -1,
+      template: -1,
     });
   });
 });
@@ -259,6 +266,11 @@ describe("validação das linhas", () => {
       steps: ["Roteiro", "Gravação"],
       briefingUrl: "https://drive.google.com/briefing",
       videosUrl: "",
+      finalUrl: "",
+      templateId: "",
+      templateName: "",
+      stepsFromTemplate: false,
+      selected: true,
       errors: [],
     });
     expect(rows[1].errors).toHaveLength(4);
@@ -297,5 +309,129 @@ describe("responsáveis múltiplos e duplicadas", () => {
     expect(rows[0].errors[0]).toContain("Já existe");
     expect(rows[1].errors).toEqual([]);
     expect(rows[2].errors[0]).toContain("repetido");
+  });
+});
+
+describe("link da entrega final", () => {
+  it("reconhece as variações do cabeçalho sem confundir com o prazo", () => {
+    expect(
+      detectDemandMapping(["Título", "Descrição", "Prazo", "Responsável", "Etapa", "Etapas da demanda", "Link do briefing", "Link dos vídeos", "Link da entrega final"]),
+    ).toEqual({ title: 0, notes: 1, dueDate: 2, owner: 3, phase: 4, steps: 5, briefingUrl: 6, videosUrl: 7, finalUrl: 8, template: -1 });
+    expect(detectDemandMapping(["Demanda", "Entrega", "Entrega final"])).toMatchObject({ title: 0, dueDate: 1, finalUrl: 2 });
+    expect(detectDemandMapping(["Demanda", "Prazo de entrega", "Link da entrega"])).toMatchObject({ dueDate: 1, finalUrl: 2 });
+    expect(detectDemandMapping(["Título", "Link da entrega final (Drive)"])).toMatchObject({ finalUrl: 1, dueDate: -1 });
+  });
+
+  it("valida o link e grava como campo adicionado", () => {
+    const mapping = { title: 0, notes: -1, dueDate: -1, owner: -1, phase: -1, steps: -1, briefingUrl: -1, videosUrl: -1, finalUrl: 1, template: -1 };
+    const [ok, bad] = normalizeDemandRows(
+      [
+        { line: 2, cells: ["Reels", "www.frame.io/final"] },
+        { line: 3, cells: ["Teaser", "pasta final"] },
+      ],
+      mapping,
+      [],
+      [],
+    );
+    expect(ok.finalUrl).toBe("https://www.frame.io/final");
+    expect(bad.errors).toEqual([expect.stringMatching(/Link da entrega final inválido/)]);
+    expect(importedTaskFields(ok, null, { deliveryType: "Reels", format: "9:16" }).customFields).toEqual([{ label: "Link da entrega final", value: "https://www.frame.io/final" }]);
+  });
+});
+
+describe("seleção das linhas", () => {
+  const mapping = { title: 0, notes: -1, dueDate: -1, owner: -1, phase: -1, steps: -1, briefingUrl: -1, videosUrl: -1, finalUrl: -1, template: -1 };
+  const table = [
+    { line: 2, cells: ["Reels"] },
+    { line: 3, cells: ["Reels"] },
+    { line: 4, cells: ["Carrossel"] },
+  ];
+  it("sem seleção, todas marcadas (repetida só a primeira)", () => {
+    const rows = normalizeDemandRows(table, mapping, [], []);
+    expect(rows.map((row) => row.selected)).toEqual([true, true, true]);
+    expect(rows[1].errors[0]).toContain("repetido");
+  });
+  it("desmarcar a primeira libera a repetida; desmarcadas ficam de fora", () => {
+    const rows = normalizeDemandRows(table, mapping, [], [], [], { selected: new Set([3]) });
+    expect(rows.map((row) => row.selected)).toEqual([false, true, false]);
+    expect(rows[1].errors).toEqual([]);
+  });
+});
+
+describe("modelo de demanda na importação", () => {
+  const template: ImportTemplate = {
+    id: "task:1",
+    name: "Reels padrão · MODELO",
+    keys: ["Reels padrão"],
+    source: "demand",
+    notes: "Gancho nos 3s",
+    type: "Reels",
+    deliveryType: "Reels",
+    format: "9:16",
+    materialsUrl: "https://drive.example/materiais",
+    referenceUrl: "",
+    customFields: [
+      { label: "Trilha", value: "Lo-fi" },
+      { label: "Link do briefing", value: "https://modelo/briefing" },
+    ],
+    attachments: [{ name: "logo.png", url: "https://cdn.example/logo.png" }],
+    useStandardCard: true,
+    steps: ["Roteiro", "Gravação", "Edição"],
+  };
+  const other: ImportTemplate = { ...template, id: "card:9:0:0", name: "Carrossel · Mensal", keys: ["Carrossel"], source: "card", steps: ["Arte"], customFields: [] };
+  const mapping = { title: 0, notes: 1, dueDate: -1, owner: -1, phase: -1, steps: 2, briefingUrl: 3, videosUrl: -1, finalUrl: -1, template: 4 };
+
+  it("aplica o modelo padrão; etapas da linha substituem as do modelo; coluna Modelo tem preferência", () => {
+    const rows = normalizeDemandRows(
+      [
+        { line: 2, cells: ["Reels 1", "", "", "https://drive/briefing-1", ""] },
+        { line: 3, cells: ["Reels 2", "Texto próprio", "Captação; Corte", "", ""] },
+        { line: 4, cells: ["Carrossel 1", "", "", "", "carrossel"] },
+        { line: 5, cells: ["Story", "", "", "", "Inexistente"] },
+      ],
+      mapping,
+      [],
+      [],
+      [],
+      { templates: [template, other], defaultTemplateId: "task:1" },
+    );
+    expect(rows[0]).toMatchObject({ templateId: "task:1", steps: ["Roteiro", "Gravação", "Edição"], stepsFromTemplate: true, errors: [] });
+    expect(rows[1]).toMatchObject({ templateId: "task:1", steps: ["Captação", "Corte"], stepsFromTemplate: false });
+    expect(rows[2]).toMatchObject({ templateId: "card:9:0:0", templateName: "Carrossel · Mensal", steps: ["Arte"] });
+    expect(rows[3].errors).toEqual([expect.stringMatching(/Modelo não encontrado/)]);
+
+    const first = importedTaskFields(rows[0], template, { deliveryType: "Projeto", format: "" });
+    expect(first).toMatchObject({
+      title: "Reels 1",
+      notes: "Gancho nos 3s",
+      type: "Reels",
+      deliveryType: "Reels",
+      format: "9:16",
+      materialsUrl: "https://drive.example/materiais",
+      attachments: [{ name: "logo.png", url: "https://cdn.example/logo.png" }],
+      steps: [
+        { text: "Roteiro", done: false },
+        { text: "Gravação", done: false },
+        { text: "Edição", done: false },
+      ],
+      isTemplate: false,
+    });
+    // Link da planilha substitui o campo de mesmo nome do modelo.
+    expect(first.customFields).toEqual([
+      { label: "Trilha", value: "Lo-fi" },
+      { label: "Link do briefing", value: "https://drive/briefing-1" },
+    ]);
+    expect(importedTaskFields(rows[1], template, { deliveryType: "", format: "" }).notes).toBe("Texto próprio");
+  });
+
+  it("sem modelo: tipo de entrega e formato do projeto", () => {
+    const [row] = normalizeDemandRows([{ line: 2, cells: ["Avulsa"] }], mapping, [], []);
+    expect(importedTaskFields(row, null, { deliveryType: "Reels", format: "9:16" })).toMatchObject({ deliveryType: "Reels", format: "9:16", steps: [], customFields: [], isTemplate: false });
+  });
+
+  it("acha o modelo pelo título ou pelo nome completo", () => {
+    expect(matchTemplate("reels padrao", [template])?.id).toBe("task:1");
+    expect(matchTemplate("Reels padrão · MODELO", [template])?.id).toBe("task:1");
+    expect(matchTemplate("x", [template])).toBeNull();
   });
 });

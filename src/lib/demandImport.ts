@@ -4,7 +4,8 @@
  * O servidor lê o arquivo (ou baixa o CSV do Google), devolve a tabela com as colunas
  * reconhecidas e, na prévia e na importação, valida cada linha: título, descrição, prazo,
  * responsável (nome ou e-mail), etapa do projeto (nome ou número), etapas da demanda
- * separadas por ";", link do briefing e link dos vídeos (http/https).
+ * separadas por ";", link do briefing, link dos vídeos e link da entrega final (http/https) e,
+ * opcionalmente, o modelo de demanda de cada linha (coluna "Modelo").
  */
 import { inflateRawSync } from "node:zlib";
 
@@ -13,7 +14,7 @@ export const DEMAND_IMPORT_MAX_ROWS = 500;
 /** Tamanho máximo do arquivo/planilha (5 MB). */
 export const DEMAND_IMPORT_MAX_BYTES = 5 * 1024 * 1024;
 
-export const DEMAND_IMPORT_FIELDS = ["title", "notes", "dueDate", "owner", "phase", "steps", "briefingUrl", "videosUrl"] as const;
+export const DEMAND_IMPORT_FIELDS = ["title", "notes", "dueDate", "owner", "phase", "steps", "briefingUrl", "videosUrl", "finalUrl", "template"] as const;
 export type DemandImportField = (typeof DEMAND_IMPORT_FIELDS)[number];
 export type DemandImportMapping = Record<DemandImportField, number>;
 
@@ -27,10 +28,26 @@ const ALIASES: Record<DemandImportField, string[]> = {
   steps: ["etapas da demanda", "checklist", "etapas", "subtarefas", "passos", "steps", "itens"],
   briefingUrl: ["link do briefing", "links do briefing", "link briefing", "briefing", "url do briefing", "briefing url", "briefing link"],
   videosUrl: ["link dos videos", "links dos videos", "link do video", "link de video", "link dos video", "videos", "video", "url dos videos", "video url", "videos link"],
+  finalUrl: [
+    "link da entrega final",
+    "links da entrega final",
+    "link entrega final",
+    "link de entrega final",
+    "link da entrega",
+    "link de entrega",
+    "link entrega",
+    "entrega final",
+    "url da entrega final",
+    "url da entrega",
+    "final delivery",
+    "delivery link",
+  ],
+  template: ["modelo", "modelo da demanda", "modelo de demanda", "cartao modelo", "demanda modelo", "template"],
 };
 
 /** Campos extras gravados na demanda como "Campos adicionados" (aparecem como links clicáveis). */
-export const DEMAND_IMPORT_LINK_LABELS = { briefingUrl: "Link do briefing", videosUrl: "Link dos vídeos" } as const;
+export const DEMAND_IMPORT_LINK_LABELS = { briefingUrl: "Link do briefing", videosUrl: "Link dos vídeos", finalUrl: "Link da entrega final" } as const;
+export const DEMAND_IMPORT_LINK_FIELDS = ["briefingUrl", "videosUrl", "finalUrl"] as const;
 
 export function fold(value: string): string {
   return value
@@ -313,7 +330,8 @@ export function detectDemandMapping(headers: string[]): DemandImportMapping {
   const used = new Set<number>();
   // "Etapas da demanda" antes de "Etapa" (o nome mais específico ganha).
   // Links antes de Descrição/Título (ex.: "Link do briefing" não é a descrição).
-  const order: DemandImportField[] = ["steps", "briefingUrl", "videosUrl", "title", "notes", "dueDate", "owner", "phase"];
+  // "Link da entrega final" antes do Prazo ("entrega" sozinho é prazo).
+  const order: DemandImportField[] = ["steps", "briefingUrl", "videosUrl", "finalUrl", "template", "title", "notes", "dueDate", "owner", "phase"];
   for (const field of order) {
     const aliases = ALIASES[field].map(fold);
     const index = folded.findIndex((header, i) => !used.has(i) && aliases.includes(header));
@@ -467,7 +485,68 @@ export interface DemandImportRow {
   steps: string[];
   briefingUrl: string;
   videosUrl: string;
+  finalUrl: string;
+  /** Modelo de demanda aplicado (o padrão da importação ou o da coluna "Modelo"). */
+  templateId: string;
+  templateName: string;
+  /** As etapas vieram do modelo (a linha não tinha "Etapas da demanda"). */
+  stepsFromTemplate: boolean;
+  /** Marcada para importar (seleção da prévia). */
+  selected: boolean;
   errors: string[];
+}
+
+/** Modelo de demanda que a importação pode aplicar (demanda salva como modelo ou demanda de um modelo de cartão). */
+export interface ImportTemplate {
+  id: string;
+  /** Nome exibido ("Reels" ou "Reels · Modelo Mensal"). */
+  name: string;
+  /** Nomes aceitos na coluna "Modelo" (título da demanda, nome exibido...). */
+  keys: string[];
+  source: "demand" | "card";
+  notes: string;
+  type: string;
+  deliveryType: string;
+  format: string;
+  materialsUrl: string;
+  referenceUrl: string;
+  customFields: { label: string; value: string }[];
+  attachments: { name: string; url: string }[];
+  useStandardCard: boolean;
+  steps: string[];
+}
+
+/** Modelo pelo nome escrito na planilha (sem acento/caixa); demandas-modelo antes das de cartão. */
+export function matchTemplate(value: string, templates: ImportTemplate[]): ImportTemplate | null {
+  const key = fold(value);
+  if (!key) return null;
+  return templates.find((template) => [template.name, ...template.keys].some((name) => fold(name) === key)) || null;
+}
+
+/**
+ * Campos da demanda criada: o modelo (descrição, tipo, cartão, campos e etapas) com os valores
+ * da linha por cima. Etapas da demanda na linha SUBSTITUEM as do modelo; links da planilha
+ * substituem o campo de mesmo nome do modelo. Nunca vira modelo (isTemplate: false).
+ */
+export function importedTaskFields(row: DemandImportRow, template: ImportTemplate | null, defaults: { deliveryType: string; format: string }) {
+  const links = DEMAND_IMPORT_LINK_FIELDS.filter((field) => row[field]).map((field) => ({ label: DEMAND_IMPORT_LINK_LABELS[field], value: row[field] }));
+  const linkLabels = new Set(links.map((field) => fold(field.label)));
+  const customFields = [...(template?.customFields || []).filter((field) => !linkLabels.has(fold(field.label))), ...links].map((field) => ({ label: field.label, value: field.value }));
+  return {
+    title: row.title,
+    notes: row.notes || template?.notes || "",
+    type: template?.type || "",
+    dueDate: row.dueDate,
+    deliveryType: template?.deliveryType || defaults.deliveryType || "",
+    format: template?.format || defaults.format || "",
+    materialsUrl: template?.materialsUrl || "",
+    referenceUrl: template?.referenceUrl || "",
+    customFields,
+    attachments: (template?.attachments || []).map((file) => ({ name: file.name, url: file.url })),
+    useStandardCard: template ? template.useStandardCard !== false : true,
+    steps: row.steps.map((text) => ({ text, done: false })),
+    isTemplate: false,
+  };
 }
 
 /** "Lai e Ícaro", "Lai, Ícaro", "Lai / Ícaro" → ["Lai", "Ícaro"]. */
@@ -494,18 +573,28 @@ export function normalizeDemandRows(
   people: ImportPerson[],
   phases: ImportPhase[],
   existingTitles: Iterable<string> = [],
+  options: {
+    templates?: ImportTemplate[];
+    /** Modelo aplicado a todas as linhas (a coluna "Modelo" de cada linha tem preferência). */
+    defaultTemplateId?: string;
+    /** Linhas marcadas para importar (null = todas). Títulos repetidos só contam entre as marcadas. */
+    selected?: Set<number> | null;
+  } = {},
 ): DemandImportRow[] {
   const existing = new Set([...existingTitles].map(titleKey));
   const seen = new Set<string>();
+  const templates = options.templates || [];
+  const fallback = options.defaultTemplateId ? templates.find((template) => template.id === options.defaultTemplateId) || null : null;
   const cell = (row: TableRow, field: DemandImportField) => (mapping[field] >= 0 ? String(row.cells[mapping[field]] ?? "").trim() : "");
   return rows.map((row) => {
     const errors: string[] = [];
+    const selected = !options.selected || options.selected.has(row.line);
     const title = cell(row, "title").replace(/\s+/g, " ").slice(0, 200);
     if (!title) errors.push("Sem título");
     const key = titleKey(title);
     if (key && existing.has(key)) errors.push("Já existe uma demanda com este título no projeto (não será criada de novo)");
-    else if (key && seen.has(key)) errors.push("Título repetido na planilha (só a primeira linha será criada)");
-    if (key) seen.add(key);
+    else if (key && selected && seen.has(key)) errors.push("Título repetido na planilha (só a primeira linha marcada será criada)");
+    if (key && selected) seen.add(key);
     const due = parseImportDate(cell(row, "dueDate"));
     if (due.error) errors.push(due.error);
     const ownerText = cell(row, "owner");
@@ -526,6 +615,14 @@ export function normalizeDemandRows(
     if (briefing.error) errors.push(briefing.error);
     const videos = parseImportLink(cell(row, "videosUrl"), "Link dos vídeos");
     if (videos.error) errors.push(videos.error);
+    const final = parseImportLink(cell(row, "finalUrl"), "Link da entrega final");
+    if (final.error) errors.push(final.error);
+    const templateText = cell(row, "template");
+    const rowTemplate = templateText ? matchTemplate(templateText, templates) : null;
+    if (templateText && !rowTemplate) errors.push(`Modelo não encontrado: "${templateText.slice(0, 60)}"`);
+    const template = rowTemplate || (templateText ? null : fallback);
+    const ownSteps = splitSteps(cell(row, "steps"));
+    const stepsFromTemplate = !ownSteps.length && Boolean(template?.steps.length);
     return {
       line: row.line,
       title,
@@ -536,9 +633,14 @@ export function normalizeDemandRows(
       assigneeIds: found.slice(1).map((person) => person._id),
       phaseId: phase?._id || "",
       phaseName: phase?.name || "",
-      steps: splitSteps(cell(row, "steps")),
+      steps: stepsFromTemplate ? [...template!.steps] : ownSteps,
       briefingUrl: briefing.url,
       videosUrl: videos.url,
+      finalUrl: final.url,
+      templateId: template?.id || "",
+      templateName: template?.name || "",
+      stepsFromTemplate,
+      selected,
       errors,
     };
   });

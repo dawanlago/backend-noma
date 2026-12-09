@@ -3,7 +3,7 @@ import { isValidObjectId } from "mongoose";
 import Project from "../models/Project";
 import ProjectUpdate from "../models/ProjectUpdate";
 import Task from "../models/Task";
-import { projectScope, seesAllProjects } from "../lib/projectAccess";
+import { projectScope, projectSections, seesAllProjects } from "../lib/projectAccess";
 import { canDeleteUpdate, updateText, updatesFilter } from "../lib/projectUpdates";
 
 function notFound(res: Response, what = "Projeto não encontrado.") {
@@ -12,7 +12,10 @@ function notFound(res: Response, what = "Projeto não encontrado.") {
 
 async function findProject(req: Request) {
   if (!isValidObjectId(req.params.id)) return null;
-  return Project.findOne({ _id: req.params.id, ...projectScope(req) }).select("_id").lean();
+  const project = await Project.findOne({ _id: req.params.id, ...projectScope(req) }).select("_id ownerId supervisorId memberAccess").lean();
+  // Equipe sem a seção "Atualizações" não vê nem publica atualizações.
+  if (project && !projectSections(req, project).includes("atualizacoes")) return null;
+  return project;
 }
 
 /** GET /projects/:id/updates?taskId= — mais recentes primeiro. */

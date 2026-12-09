@@ -6,19 +6,23 @@ import Lead from "../models/Lead";
 import Project, { PROJECT_STATUSES, type IProject, type ProjectStatus } from "../models/Project";
 import ProjectTemplate, { DEFAULT_PROJECT_PHASES, type IProjectTemplatePhase } from "../models/ProjectTemplate";
 import Task, { type ITask } from "../models/Task";
+import TaskLabel from "../models/TaskLabel";
+import { sanitizeLabelIds } from "../lib/taskLabels";
 import ProjectUpdate from "../models/ProjectUpdate";
 import { applyDemandFields } from "../lib/taskFields";
 import ToolDocument from "../models/ToolDocument";
 import User from "../models/User";
 import { notify } from "../lib/notifications";
 import { removeEvent, syncTask } from "../lib/googleCalendar";
-import { projectScope, seesAllProjects } from "../lib/projectAccess";
+import { canManageMemberAccess, projectScope, projectSections, seesAllProjects } from "../lib/projectAccess";
+import { ALL_SECTIONS, sanitizeMemberAccess, stripHiddenBody, stripProject } from "../lib/projectMemberAccess";
 import { DURATION_UNITS, PROJECT_KINDS, sanitizeDuration, type DurationUnit, type ProjectKind } from "../lib/projectDuration";
-import { decorateTasks, normalizeAssignees, notifyNewMembers } from "../lib/taskAccess";
+import { decorateTasks, memberOrStepFilter, normalizeAssignees, notifyNewMembers } from "../lib/taskAccess";
 import { clampPercent, countTasks, progressFromCounts, type TaskCounts } from "../lib/projectProgress";
 import { isRecurrence } from "../lib/projectBoard";
 import { currentOrgId } from "../lib/tenant";
 import { TOOL_MODULES } from "../types";
+import { onDemandCompleted } from "../lib/demandCompletion";
 
 /** Equipe do projeto: só usuários ativos da empresa (até 30), sem repetir. */
 async function validMembers(value: unknown): Promise<Types.ObjectId[]> {
@@ -122,7 +126,9 @@ async function clientNameFor(contactId?: Types.ObjectId, companyId?: Types.Objec
 }
 
 /** Aplica o corpo da requisição (criação e edição). */
-export async function applyBody(req: Request, project: IProject, body: Record<string, unknown>) {
+export async function applyBody(req: Request, project: IProject, input: Record<string, unknown>) {
+  // Equipe com acesso limitado não altera o que não enxerga (ex.: valor do projeto).
+  const body = project.isNew ? input : stripHiddenBody(input, projectSections(req, project));
   if (typeof body.name === "string" && body.name.trim()) project.name = body.name.trim();
   if (typeof body.notes === "string") project.notes = body.notes;
   if (typeof body.status === "string" && PROJECT_STATUSES.includes(body.status as ProjectStatus)) project.status = body.status as ProjectStatus;
@@ -142,6 +148,13 @@ export async function applyBody(req: Request, project: IProject, body: Record<st
   if (body.value !== undefined) project.value = Math.max(0, Math.round((Number(body.value) || 0) * 100) / 100);
   if (body.supervisorId !== undefined) project.supervisorId = idOrUndefined(body.supervisorId);
   if (Array.isArray(body.memberIds)) project.set("memberIds", await validMembers(body.memberIds));
+  // O que cada pessoa da equipe vê: só responsável, supervisão e admins definem; quem sai da equipe sai da lista.
+  if (Array.isArray(body.memberAccess) && canManageMemberAccess(req, project)) {
+    project.set("memberAccess", sanitizeMemberAccess(body.memberAccess, project));
+  } else if (project.isModified("memberIds") && project.memberAccess?.length) {
+    const current = project.memberAccess.map((entry) => ({ userId: String(entry.userId), sections: [...(entry.sections || [])] }));
+    project.set("memberAccess", sanitizeMemberAccess(current, project));
+  }
   // Trocar o responsável: quem vê só os próprios projetos não passa o projeto para outra pessoa.
   if (body.ownerId !== undefined && seesAllProjects(req)) {
     const ownerId = idOrUndefined(body.ownerId);
@@ -262,7 +275,12 @@ export async function listProjects(req: Request, res: Response, next: NextFuncti
     }
     if (typeof req.query.leadId === "string" && isValidObjectId(req.query.leadId)) filter.leadId = req.query.leadId;
     const docs = (await Project.find(filter).sort({ dueDate: 1, createdAt: -1 }).limit(1000).lean()) as unknown as LeanProject[];
-    res.json({ data: await decorate(docs) });
+    // Equipe com acesso limitado: sem o valor/informações que não enxerga.
+    const data = (await decorate(docs)).map((item) => {
+      const { memberAccess: _access, ...rest } = stripProject(item as Record<string, unknown>, projectSections(req, item), req.user!._id);
+      return rest;
+    });
+    res.json({ data });
   } catch (error) {
     next(error);
   }
@@ -280,7 +298,7 @@ async function withTaskNames<T extends { ownerId?: unknown; assigneeIds?: unknow
 }
 
 /** Projeto completo: progresso, demandas e títulos dos documentos ligados. */
-export async function detail(project: IProject) {
+export async function detail(project: IProject, req?: Request) {
   const tasks = await Task.find({ projectId: project._id }).sort({ done: 1, dueDate: 1, createdAt: 1 }).lean();
   const counts = new Map([[String(project._id), countTasks(tasks)]]);
   const [decorated] = await decorate([project.toObject() as unknown as LeanProject], counts);
@@ -294,7 +312,7 @@ export async function detail(project: IProject) {
   const linked = (doc?: { _id: unknown; title: string; updatedAt: Date } | null) => (doc ? { _id: String(doc._id), title: doc.title, updatedAt: doc.updatedAt } : null);
   const scriptById = new Map(scripts.map((doc) => [String(doc._id), linked(doc)]));
   const named = await withTaskNames(tasks);
-  return {
+  const full = {
     ...decorated,
     tasks: named.map((task) => ({ ...task, script: task.scriptId ? scriptById.get(String(task.scriptId)) || null : null })),
     proposal: linked(proposal),
@@ -302,13 +320,20 @@ export async function detail(project: IProject) {
     script: project.scriptId ? scriptById.get(String(project.scriptId)) || null : null,
     lead: lead ? { _id: String(lead._id), name: lead.name, status: lead.status } : null,
   };
+  if (!req) return { ...full, access: { sections: ALL_SECTIONS, canManage: true } };
+  // O que quem está logado vê (Equipe → "O que vê") e se pode mudar o acesso dos outros.
+  const sections = projectSections(req, project);
+  const canManage = canManageMemberAccess(req, project);
+  const visible = stripProject(full as unknown as Record<string, unknown>, sections, req.user!._id) as typeof full;
+  if (!canManage) delete (visible as Record<string, unknown>).memberAccess;
+  return { ...visible, access: { sections, canManage } };
 }
 
 export async function getProject(req: Request, res: Response, next: NextFunction) {
   try {
     const project = await findProject(req);
     if (!project) return notFound(res);
-    res.json({ data: await detail(project) });
+    res.json({ data: await detail(project, req) });
   } catch (error) {
     next(error);
   }
@@ -326,7 +351,7 @@ export async function createProject(req: Request, res: Response, next: NextFunct
     if (!Array.isArray(body.phases)) project.set("phases", (await templatePhases()).map((phase) => ({ ...phase, manualProgress: 0 })));
     await project.save();
     await notifySupervisor(req, project, undefined);
-    res.status(201).json({ data: await detail(project) });
+    res.status(201).json({ data: await detail(project, req) });
   } catch (error) {
     next(error);
   }
@@ -375,7 +400,7 @@ export async function updateProject(req: Request, res: Response, next: NextFunct
         link: `/projetos/${project._id}`,
       });
     }
-    res.json({ data: await detail(project) });
+    res.json({ data: await detail(project, req) });
   } catch (error) {
     next(error);
   }
@@ -436,7 +461,7 @@ export async function createFromLead(req: Request, res: Response, next: NextFunc
     }
     const existing = await Project.findOne({ leadId: lead._id, ...projectScope(req) });
     if (existing) {
-      res.json({ data: await detail(existing), existing: true });
+      res.json({ data: await detail(existing, req), existing: true });
       return;
     }
     const proposal = await ToolDocument.findOne({ tool: "proposal", "data.leadId": String(lead._id) }).sort({ updatedAt: -1 }).select("_id").lean();
@@ -466,7 +491,7 @@ export async function createFromLead(req: Request, res: Response, next: NextFunc
       { timestamps: false },
     );
     await notifySupervisor(req, project, undefined);
-    res.status(201).json({ data: await detail(project), existing: false });
+    res.status(201).json({ data: await detail(project, req), existing: false });
   } catch (error) {
     next(error);
   }
@@ -490,6 +515,10 @@ async function applyTaskBody(req: Request, task: ITask, project: IProject, body:
   else if (ownerId) task.assigneeIds = task.assigneeIds.filter((id) => String(id) !== String(task.ownerId));
   if (body.scriptId !== undefined) task.scriptId = await resolveLinkedDoc(req, "script", body.scriptId, task.scriptId);
   if (typeof body.isTemplate === "boolean") task.isTemplate = body.isTemplate;
+  if (body.labelIds !== undefined) {
+    const known = Array.isArray(body.labelIds) && body.labelIds.length ? (await TaskLabel.find().select("_id").lean()).map((label) => String(label._id)) : [];
+    task.set("labelIds", sanitizeLabelIds(body.labelIds, known).map((id) => new Types.ObjectId(id)));
+  }
   applyDemandFields(task, body);
 }
 
@@ -533,7 +562,7 @@ export async function listDemandTemplates(req: Request, res: Response, next: Nex
     const projects = await Project.find(projectScope(req)).select("_id name").limit(2000).lean();
     const names = new Map(projects.map((project) => [String(project._id), project.name]));
     const tasks = await Task.find({ isTemplate: true, projectId: { $in: projects.map((project) => project._id) } })
-      .select("title projectId type deliveryType format steps")
+      .select("title projectId type deliveryType format steps createdAt")
       .sort({ title: 1 })
       .limit(300)
       .lean();
@@ -546,8 +575,32 @@ export async function listDemandTemplates(req: Request, res: Response, next: Nex
         deliveryType: task.deliveryType || "",
         format: task.format || "",
         stepsCount: (task.steps || []).length,
+        createdAt: task.createdAt,
       })),
     });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /projects/demand-templates/unmark { ids } — tira demandas da lista de modelos
+ * (a demanda continua no projeto; só deixa de aparecer em "Usar modelo").
+ */
+export async function unmarkDemandTemplates(req: Request, res: Response, next: NextFunction) {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((id: unknown) => typeof id === "string" && isValidObjectId(id)).slice(0, 500) : [];
+    if (!ids.length) {
+      res.status(400).json({ error: "Escolha ao menos um modelo." });
+      return;
+    }
+    const projects = await Project.find(projectScope(req)).select("_id").limit(2000).lean();
+    const result = await Task.updateMany(
+      { _id: { $in: ids }, isTemplate: true, projectId: { $in: projects.map((project) => project._id) } },
+      { $set: { isTemplate: false } },
+      { timestamps: false },
+    );
+    res.json({ data: { updated: result.modifiedCount } });
   } catch (error) {
     next(error);
   }
@@ -574,6 +627,8 @@ export async function createProjectTask(req: Request, res: Response, next: NextF
       return;
     }
     const task = new Task({ ownerId: req.user!._id, projectId: project._id, leadId: project.leadId });
+    // Criar uma demanda nunca cria um modelo: "Salvar como modelo" é sempre uma ação explícita depois (PATCH).
+    delete body.isTemplate;
     // "Usar modelo": parte de uma demanda existente; o corpo (título, etapa, prazo...) tem a palavra final.
     if (body.fromTaskId !== undefined) {
       const source = await findSourceTask(req, body.fromTaskId);
@@ -586,6 +641,7 @@ export async function createProjectTask(req: Request, res: Response, next: NextF
     } else {
       await applyTaskBody(req, task, project, body);
     }
+    task.isTemplate = false;
     await task.save();
     await syncTask(task);
     await notifyAssignee(req, task, project);
@@ -602,13 +658,16 @@ export async function updateProjectTask(req: Request, res: Response, next: NextF
   try {
     const project = await findProject(req);
     if (!project || !isValidObjectId(req.params.taskId)) return notFound(res);
-    const task = await Task.findOne({ _id: req.params.taskId, projectId: project._id });
+    // Equipe com "só as suas demandas" não altera as dos outros.
+    const own = projectSections(req, project).includes("demandas") ? {} : memberOrStepFilter(req.user!._id);
+    const task = await Task.findOne({ _id: req.params.taskId, projectId: project._id, ...own });
     if (!task) {
       res.status(404).json({ error: "Demanda não encontrada." });
       return;
     }
     const previousOwner = String(task.ownerId);
     const previousMembers = [task.ownerId, ...task.assigneeIds].map(String);
+    const wasDone = task.done;
     await applyTaskBody(req, task, project, (req.body || {}) as Record<string, unknown>);
     const reassigned = String(task.ownerId) !== previousOwner;
     // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.
@@ -620,6 +679,7 @@ export async function updateProjectTask(req: Request, res: Response, next: NextF
     await syncTask(task);
     if (reassigned) await notifyAssignee(req, task, project);
     await notifyNewMembers(req, task, [...previousMembers, task.ownerId]);
+    if (!wasDone && task.done) await onDemandCompleted(req, task);
     const [data] = await withTaskNames([task.toObject()]);
     res.json({ data });
   } catch (error) {
@@ -631,7 +691,8 @@ export async function deleteProjectTask(req: Request, res: Response, next: NextF
   try {
     const project = await findProject(req);
     if (!project || !isValidObjectId(req.params.taskId)) return notFound(res);
-    const task = await Task.findOneAndDelete({ _id: req.params.taskId, projectId: project._id });
+    const own = projectSections(req, project).includes("demandas") ? {} : memberOrStepFilter(req.user!._id);
+    const task = await Task.findOneAndDelete({ _id: req.params.taskId, projectId: project._id, ...own });
     if (!task) {
       res.status(404).json({ error: "Demanda não encontrada." });
       return;

@@ -31,6 +31,9 @@ export interface DemandStep {
   doneAt?: Date;
   doneBy?: unknown;
   doneByName?: string;
+  /** Responsável pela etapa (id do usuário) e prazo da etapa (YYYY-MM-DD). */
+  assigneeId?: unknown;
+  dueDate?: string;
 }
 
 export interface DemandFields {
@@ -95,6 +98,39 @@ interface StoredStep {
   doneAt?: Date;
   doneBy?: unknown;
   doneByName?: string;
+  assigneeId?: unknown;
+  dueDate?: string;
+}
+
+/** Prazo da etapa: YYYY-MM-DD válido ou vazio. `undefined` quando o valor é inválido. */
+export function stepDueDate(value: unknown): string | undefined {
+  if (value === null || value === "") return "";
+  if (typeof value !== "string") return undefined;
+  const date = value.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) return undefined;
+  return date;
+}
+
+const OBJECT_ID = /^[a-f0-9]{24}$/i;
+
+/**
+ * Nova ordem das etapas a partir da lista de ids (PATCH /tasks/:id/steps/order).
+ * Ids desconhecidos são ignorados; as etapas que faltarem na lista ficam no fim, na ordem de antes.
+ */
+export function reorderSteps<T extends { _id?: unknown }>(steps: T[], ids: unknown): T[] | null {
+  if (!Array.isArray(ids)) return null;
+  const byId = new Map(steps.map((step) => [String(step._id), step]));
+  const ordered: T[] = [];
+  const used = new Set<string>();
+  for (const id of ids) {
+    const key = String(id);
+    const step = byId.get(key);
+    if (!step || used.has(key)) continue;
+    used.add(key);
+    ordered.push(step);
+  }
+  for (const step of steps) if (!used.has(String(step._id))) ordered.push(step);
+  return ordered;
 }
 
 /**
@@ -113,6 +149,10 @@ export function sanitizeSteps(value: unknown, previous: StoredStep[] = [], now =
       const step: DemandStep = { text: stepText(item.text), done };
       if (id) step._id = id;
       const old = id ? before.get(id) : undefined;
+      if (typeof item.assigneeId === "string" && OBJECT_ID.test(item.assigneeId)) step.assigneeId = item.assigneeId;
+      else if (item.assigneeId === undefined && old?.assigneeId) step.assigneeId = old.assigneeId;
+      const due = item.dueDate === undefined ? old?.dueDate : stepDueDate(item.dueDate);
+      if (due) step.dueDate = due;
       if (done) {
         step.doneAt = old?.done && old.doneAt ? old.doneAt : now;
         if (old?.done && old.doneBy) {
@@ -140,6 +180,11 @@ export function applyStepChange(
     const value = stepText(body.text);
     if (!value) return "Escreva a etapa.";
     step.text = value;
+  }
+  if (body.dueDate !== undefined) {
+    const due = stepDueDate(body.dueDate);
+    if (due === undefined) return "Prazo da etapa inválido.";
+    step.dueDate = due;
   }
   if (body.done !== undefined) {
     if (typeof body.done !== "boolean") return "Valor inválido para concluída.";

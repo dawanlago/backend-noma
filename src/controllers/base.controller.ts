@@ -14,6 +14,7 @@ import Task from "../models/Task";
 import { recordScope, withOwnerNames } from "../lib/ownership";
 import { phoneKey } from "../lib/phone";
 import { entryTotal } from "../lib/lateCharge";
+import { leadsWithContact } from "../lib/leadContacts";
 
 /* Base de dados: contatos (pessoas) e empresas, com perfil e históricos. */
 
@@ -197,6 +198,15 @@ export async function deleteContact(req: Request, res: Response, next: NextFunct
       return;
     }
     await Relation.deleteMany({ $or: [{ "from.kind": "contact", "from.id": doc._id }, { "to.kind": "contact", "to.id": doc._id }] });
+    // Sai das negociações; onde era o principal, o próximo contato assume (o hook do modelo acerta o resto).
+    const leads = await Lead.find(leadsWithContact(doc._id));
+    for (const lead of leads) {
+      lead.contactIds = lead.contactIds.filter((id) => String(id) !== String(doc._id)) as never;
+      if (String(lead.contactId) === String(doc._id)) lead.contactId = lead.contactIds[0];
+      if (!lead.contactIds.length) lead.contactName = "";
+      else if (lead.isModified("contactId")) lead.contactName = (await Contact.findById(lead.contactIds[0]).select("name").lean())?.name || "";
+      await lead.save({ timestamps: false });
+    }
     res.status(204).send();
   } catch (error) {
     next(error);
@@ -249,8 +259,11 @@ export async function listDuplicateContacts(_req: Request, res: Response, next: 
     const ids = duplicated.flatMap(([, list]) => list.map((contact) => contact._id));
     const counts = ids.length
       ? await Lead.aggregate<{ _id: Types.ObjectId; count: number }>([
-          { $match: { contactId: { $in: ids } } },
-          { $group: { _id: "$contactId", count: { $sum: 1 } } },
+          { $match: { $or: [{ contactId: { $in: ids } }, { contactIds: { $in: ids } }] } },
+          { $project: { ids: { $setUnion: [{ $ifNull: ["$contactIds", []] }, { $cond: [{ $ifNull: ["$contactId", false] }, ["$contactId"], []] }] } } },
+          { $unwind: "$ids" },
+          { $match: { ids: { $in: ids } } },
+          { $group: { _id: "$ids", count: { $sum: 1 } } },
         ])
       : [];
     const leadsOf = new Map(counts.map((row) => [String(row._id), row.count]));
@@ -297,7 +310,7 @@ export async function mergeContacts(req: Request, res: Response, next: NextFunct
 
     const moved = { contactId: source._id };
     await Promise.all([
-      Lead.updateMany(moved, { $set: { contactId: target._id, contactName: target.name } }, { timestamps: false }),
+      Lead.updateMany(moved, { $set: { contactId: target._id, contactName: target.name } }, { timestamps: false }).then(() => mergeLeadContacts(source._id, target._id)),
       FinanceEntry.updateMany(moved, { $set: { contactId: target._id } }, { timestamps: false }),
       StoredFile.updateMany(moved, { $set: { contactId: target._id } }, { timestamps: false }),
       NPSRating.updateMany(moved, { $set: { contactId: target._id } }, { timestamps: false }),
@@ -394,6 +407,17 @@ export async function deleteCompany(req: Request, res: Response, next: NextFunct
   }
 }
 
+/** Mesclagem: nas listas de contatos das negociações, o contato de origem vira o destino (sem repetir). */
+async function mergeLeadContacts(sourceId: Types.ObjectId, targetId: Types.ObjectId) {
+  const leads = await Lead.find({ contactIds: sourceId }).select("contactId contactIds");
+  for (const lead of leads) {
+    const ids = [...new Set(lead.contactIds.map((id) => (String(id) === String(sourceId) ? String(targetId) : String(id))))];
+    // Mantém o principal já trocado pelo updateMany acima na frente.
+    const primary = String(lead.contactId || ids[0]);
+    await Lead.updateOne({ _id: lead._id }, { $set: { contactIds: [primary, ...ids.filter((id) => id !== primary)] } }, { timestamps: false });
+  }
+}
+
 /* ---------------------------------- Perfis --------------------------------- */
 
 async function history(req: Request, leadFilter: Record<string, unknown>, entryFilter: Record<string, unknown>, fileFilter: Record<string, unknown>) {
@@ -457,7 +481,7 @@ export async function getContactProfile(req: Request, res: Response, next: NextF
     const found = ids.length ? await Company.find({ _id: { $in: ids } }).select("name logo").lean() : [];
     // Na ordem do cadastro: a primeira é a principal.
     const companies = ids.map((id) => found.find((company) => String(company._id) === id)).filter((company): company is (typeof found)[number] => Boolean(company));
-    const data = await history(req, { contactId: contact._id }, { contactId: contact._id }, { contactId: contact._id });
+    const data = await history(req, leadsWithContact(contact._id), { contactId: contact._id }, { contactId: contact._id });
     res.json({ data: { contact, company: companies[0] || null, companies, ...data } });
   } catch (error) {
     next(error);
@@ -475,7 +499,8 @@ export async function getCompanyProfile(req: Request, res: Response, next: NextF
     const contacts = await Contact.find({ companyIds: company._id }).sort({ name: 1 }).lean();
     const contactIds = contacts.map((contact) => contact._id);
     const either = { $or: [{ companyId: company._id }, { contactId: { $in: contactIds } }] };
-    const data = await history(req, either, either, either);
+    const leadFilter = { $or: [{ companyId: company._id }, { contactId: { $in: contactIds } }, { contactIds: { $in: contactIds } }] };
+    const data = await history(req, leadFilter, either, either);
     res.json({ data: { company, contacts, ...data } });
   } catch (error) {
     next(error);

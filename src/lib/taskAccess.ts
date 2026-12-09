@@ -6,7 +6,8 @@ import Task, { type ITask } from "../models/Task";
 import User from "../models/User";
 import { notify } from "./notifications";
 import { ownerScope, recordScope } from "./ownership";
-import { projectScope } from "./projectAccess";
+import { projectScope, projectSections } from "./projectAccess";
+import { ALL_SECTIONS, isOwnTask, type ProjectSection } from "./projectMemberAccess";
 
 /** Máximo de membros por atividade. */
 export const MAX_ASSIGNEES = 20;
@@ -23,14 +24,36 @@ export function withMembers(scope: Record<string, unknown>): Record<string, unkn
   return { ...rest, ...memberFilter(ownerId) };
 }
 
-/** Listagem de atividades: quem vê tudo pode filtrar por ?ownerId= (responsável ou membro); os demais veem as suas. */
-export function taskListScope(req: Request) {
-  return withMembers(ownerScope(req));
+/** Atividades de uma pessoa incluindo as demandas em que ela é responsável por alguma etapa. */
+export function memberOrStepFilter(userId: unknown): Record<string, unknown> {
+  return { $or: [{ ownerId: userId }, { assigneeIds: userId }, { "steps.assigneeId": userId }] };
 }
 
-/** Ler/alterar uma atividade: quem vê tudo acessa qualquer uma; os demais, as que são responsáveis ou membros. */
+/** `withMembers` que também inclui as demandas com etapa atribuída à pessoa. */
+function withMembersAndSteps(scope: Record<string, unknown>): Record<string, unknown> {
+  if (!scope.ownerId) return scope;
+  const { ownerId, ...rest } = scope;
+  return { ...rest, ...memberOrStepFilter(ownerId) };
+}
+
+/**
+ * Listagem de atividades: quem vê tudo pode filtrar por ?ownerId= (responsável, membro ou etapa);
+ * os demais veem as suas (inclusive demandas com uma etapa atribuída a eles).
+ */
+export function taskListScope(req: Request) {
+  return withMembersAndSteps(ownerScope(req));
+}
+
+/** Ler/alterar uma atividade: quem vê tudo acessa qualquer uma; os demais, as que são responsáveis, membros ou têm etapa. */
 export function taskRecordScope(req: Request) {
-  return withMembers(recordScope(req));
+  return withMembersAndSteps(recordScope(req));
+}
+
+/** Seções do projeto da demanda que a pessoa vê (sem projeto: tudo). */
+export async function taskSections(req: Request, task: { projectId?: unknown }): Promise<ProjectSection[]> {
+  if (!task.projectId) return ALL_SECTIONS;
+  const project = await Project.findById(task.projectId).select("ownerId supervisorId memberAccess").lean();
+  return project ? projectSections(req, project) : ALL_SECTIONS;
 }
 
 /** Ids válidos, sem repetir e sem o responsável (que já é dono). */
@@ -58,7 +81,11 @@ export async function findAccessibleTask(req: Request, id: string) {
   if (own) return own;
   const task = await Task.findById(id);
   if (!task) return null;
-  if (task.projectId && (await Project.exists({ _id: task.projectId, ...projectScope(req) }))) return task;
+  if (task.projectId) {
+    const project = await Project.findOne({ _id: task.projectId, ...projectScope(req) }).select("ownerId supervisorId memberAccess").lean();
+    // Equipe com "só as suas demandas": as dos outros ficam fora.
+    if (project && (projectSections(req, project).includes("demandas") || isOwnTask(task, req.user!._id))) return task;
+  }
   if (task.leadId && (await Lead.exists({ _id: task.leadId, ...recordScope(req) }))) return task;
   return null;
 }
@@ -83,6 +110,7 @@ export async function notifyNewMembers(req: Request, task: ITask, previous: unkn
 interface DecoratableTask {
   ownerId?: unknown;
   assigneeIds?: unknown[];
+  steps?: { assigneeId?: unknown }[];
   leadId?: unknown;
   projectId?: unknown;
   comments?: unknown[];
@@ -91,7 +119,13 @@ interface DecoratableTask {
 /** Nomes e fotos do responsável e dos membros, nome da negociação e do projeto. */
 export async function decorateTasks<T extends DecoratableTask>(tasks: T[]) {
   const userIds = [
-    ...new Set(tasks.flatMap((task) => [task.ownerId, ...(task.assigneeIds || [])]).map(String).filter((id) => isValidObjectId(id))),
+    ...new Set(
+      tasks
+        .flatMap((task) => [task.ownerId, ...(task.assigneeIds || []), ...(task.steps || []).map((step) => step.assigneeId)])
+        .filter(Boolean)
+        .map(String)
+        .filter((id) => isValidObjectId(id)),
+    ),
   ];
   const leadIds = [...new Set(tasks.map((task) => String(task.leadId || "")).filter(Boolean))];
   const projectIds = [...new Set(tasks.map((task) => String(task.projectId || "")).filter(Boolean))];
@@ -115,6 +149,15 @@ export async function decorateTasks<T extends DecoratableTask>(tasks: T[]) {
       projectName: project?.name || "",
       projectPhases: project ? (project.phases || []).map((phase) => ({ _id: String(phase._id), name: phase.name })) : undefined,
       commentsCount: (task.comments || []).length,
+      ...(task.steps
+        ? {
+            // Etapas com nome e foto de quem é responsável por elas.
+            steps: task.steps.map((step) => {
+              const person = step.assigneeId ? people.get(String(step.assigneeId)) : undefined;
+              return person ? { ...step, assigneeName: person.name, assigneeAvatar: person.avatarUrl } : step;
+            }),
+          }
+        : {}),
     };
   });
 }

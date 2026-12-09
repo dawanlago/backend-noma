@@ -1,7 +1,10 @@
 import type { NextFunction, Request, Response } from "express";
-import { notify } from "../lib/notifications";
-import { isValidObjectId } from "mongoose";
+import { notify, orgAdmins } from "../lib/notifications";
+import { Types, isValidObjectId } from "mongoose";
 import Contact from "../models/Contact";
+import SpaceMessage from "../models/SpaceMessage";
+import { becamePublished, mentionRecipients, spaceRecipients } from "../lib/noteActivity";
+import { REF_TYPES, mentionedUserIds, newlyMentioned, parseRefs, plainText, relatedNotesFilter, type RefType, type RelatedIds } from "../lib/noteRefs";
 import Lead from "../models/Lead";
 import Note from "../models/Note";
 import NoteGroup from "../models/NoteGroup";
@@ -307,6 +310,7 @@ export async function createNote(req: Request, res: Response, next: NextFunction
       attachments: sanitizeAttachments(req.body.attachments),
       title: String(req.body.title || (kind === "parecer" ? "Novo parecer" : "Nova anotação")).trim() || "Sem título",
       content: String(req.body.content || ""),
+      refs: parseRefs(String(req.body.content || "")),
       order: -Date.now(),
     });
     const stepSync = await syncNoteSteps(req, {
@@ -317,6 +321,7 @@ export async function createNote(req: Request, res: Response, next: NextFunction
       wasEnabled: syncSteps,
       enabled: syncSteps,
     });
+    await notifyNoteActivity(req, null, doc.toObject());
     res.status(201).json({ data: { ...(await presentOne(req, doc.toJSON())), stepSync } });
   } catch (error) {
     next(error);
@@ -342,7 +347,10 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
     const body = req.body || {};
     const set: Record<string, unknown> = {};
     if (typeof body.title === "string") set.title = body.title.trim() || "Sem título";
-    if (typeof body.content === "string") set.content = body.content;
+    if (typeof body.content === "string") {
+      set.content = body.content;
+      set.refs = parseRefs(body.content);
+    }
     const textChanged = Object.keys(set).length > 0;
     if (body.kind === "nota" || body.kind === "parecer") set.kind = body.kind;
     if (body.checklist !== undefined) set.checklist = sanitizeChecklist(body.checklist);
@@ -398,6 +406,7 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
       res.status(409).json({ error: "Esta nota foi alterada por outra pessoa — recarregue.", data });
       return;
     }
+    await notifyNoteActivity(req, doc, saved);
     // Checklist, menções ou interruptor mudaram: leva as marcações para as etapas das demandas.
     let stepSync: StepSyncReport | undefined;
     if ("checklist" in set || "links" in set || "syncSteps" in set || "kind" in set) {
@@ -534,6 +543,144 @@ export async function unshareNote(req: Request, res: Response, next: NextFunctio
     await doc.save();
     const [data] = await withNames([doc.toJSON()]);
     res.json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/* ---------- Avisos das notas (publicação no espaço e menções "@") ---------- */
+
+interface NoteActivityLike {
+  _id: unknown;
+  ownerId: unknown;
+  kind?: string;
+  title?: string;
+  content?: string;
+  spaceId?: unknown;
+  shared?: boolean;
+  shares?: { userId: unknown }[];
+  refs?: { type: string; id: unknown }[];
+}
+
+/**
+ * Depois de criar/salvar: avisa o espaço quando a nota passa a ficar visível nele (membros, quem
+ * criou o espaço e admins; desligável em "Notas e pareceres dos espaços") e avisa quem foi
+ * mencionado com "@" e consegue abrir a nota (desligável em "Menções"). Quem escreveu não é avisado.
+ */
+async function notifyNoteActivity(req: Request, before: NoteActivityLike | null, after: NoteActivityLike) {
+  try {
+    const actor = req.user!;
+    const published = becamePublished(before as never, after as never);
+    const space = after.spaceId ? await NoteSpace.findById(after.spaceId).select("name memberIds createdBy").lean() : null;
+    const admins = await orgAdmins();
+    const what = after.kind === "parecer" ? "um parecer" : "uma nota";
+    const link = `/anotacoes/${String(after._id)}`;
+    // Quem pode abrir a nota: dono, compartilhados e, se publicada no espaço, membros e admins.
+    const viewers = new Set([String(after.ownerId), ...(after.shares || []).map((share) => String(share.userId))]);
+    if (after.shared && space) for (const id of [...(space.memberIds || []).map(String), ...admins]) viewers.add(id);
+    // Menção nova; ao publicar, também quem já estava mencionado (antes não via a nota).
+    const candidates = published ? mentionedUserIds(after.refs || []) : newlyMentioned(before?.refs || [], after.refs || []);
+    const mentioned = mentionRecipients(candidates, actor._id, (id) => viewers.has(id));
+    if (mentioned.length) {
+      await notify(mentioned, {
+        type: "note_mention",
+        title: `${actor.name} mencionou você em ${what}`,
+        body: `"${after.title || "Sem título"}"${after.content ? ` · ${plainText(after.content, 100)}` : ""}`,
+        link,
+        pref: "mentions",
+      });
+    }
+    if (!published || !space) return;
+    await notify(spaceRecipients(space, admins, actor._id, mentioned), {
+      type: "note_published",
+      title: `${actor.name} publicou ${what} no ${space.name}`,
+      body: after.title || "Sem título",
+      link,
+      pref: "notesActivity",
+    });
+  } catch (error) {
+    console.error("[avisos das notas]", error instanceof Error ? error.message : error);
+  }
+}
+
+/* ---------- Histórico no registro (contato, empresa, projeto, negociação) ---------- */
+
+const RELATED_TYPES = REF_TYPES.filter((type) => type !== "user") as Exclude<RefType, "user">[];
+
+/** Registros ligados ao contato/empresa/projeto/negociação (para achar também as notas deles). */
+async function relatedIds(type: Exclude<RefType, "user">, id: Types.ObjectId): Promise<RelatedIds> {
+  const ids = async (query: Promise<{ _id: unknown }[]>) => (await query).map((item) => new Types.ObjectId(String(item._id)));
+  if (type === "contact") {
+    const [leadIds, projectIds] = await Promise.all([
+      ids(Lead.find({ contactId: id }).select("_id").limit(500).lean()),
+      ids(Project.find({ contactId: id }).select("_id").limit(500).lean()),
+    ]);
+    return { id, leadIds, projectIds };
+  }
+  if (type === "company") {
+    const [contactIds, leadIds, projectIds] = await Promise.all([
+      ids(Contact.find({ $or: [{ companyId: id }, { companyIds: id }] }).select("_id").limit(500).lean()),
+      ids(Lead.find({ companyId: id }).select("_id").limit(500).lean()),
+      ids(Project.find({ companyId: id }).select("_id").limit(500).lean()),
+    ]);
+    return { id, contactIds, leadIds, projectIds };
+  }
+  if (type === "project") {
+    const taskIds = await ids(Task.find({ projectId: id }).select("_id").limit(3000).lean());
+    return { id, taskIds };
+  }
+  return { id };
+}
+
+/** Como a nota se liga ao registro: vínculo direto, menção "@" no texto ou por um registro ligado. */
+function relationOf(note: { links?: LinksLike; refs?: { id: unknown }[] }, id: string) {
+  const links = note.links || {};
+  if ([links.contactId, links.projectId, links.leadId, ...(links.leadIds || [])].some((value) => value && String(value) === id)) return "vinculo";
+  if ((note.refs || []).some((ref) => String(ref.id) === id)) return "mencao";
+  return "relacionado";
+}
+
+/**
+ * GET /notes/related?type=contact|company|project|lead&id= — notas e pareceres (e mensagens das conversas)
+ * que vinculam ou mencionam o registro, que a pessoa pode ver. Mais novos primeiro.
+ */
+export async function listRelatedNotes(req: Request, res: Response, next: NextFunction) {
+  try {
+    const type = String(req.query.type || "") as Exclude<RefType, "user">;
+    const id = String(req.query.id || "");
+    if (!RELATED_TYPES.includes(type) || !isValidObjectId(id)) {
+      res.status(400).json({ error: "Informe o registro." });
+      return;
+    }
+    const related = await relatedIds(type, new Types.ObjectId(id));
+    const visible = await visibleTo(req);
+    const notes = await Note.find({ $and: [visible, relatedNotesFilter(type, related)] })
+      .select("-demands")
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
+    // Mensagens das conversas que mencionam o registro (só dos espaços que a pessoa acessa).
+    const refIds = [related.id, ...(related.contactIds || []), ...(related.projectIds || [])];
+    const spaceFilter = isOrgAdmin(req) ? {} : { spaceId: { $in: await memberSpaceIds(req.user!._id) } };
+    const messages = await SpaceMessage.find({ ...spaceFilter, kind: "message", "refs.id": { $in: refIds } }).sort({ createdAt: -1 }).limit(30).lean();
+    const [authors, spaces] = await Promise.all([
+      User.find({ _id: { $in: [...new Set(messages.map((message) => String(message.authorId)))] } }).select("name").lean(),
+      NoteSpace.find({ _id: { $in: [...new Set(messages.map((message) => String(message.spaceId)))] } }).select("name").lean(),
+    ]);
+    const named = await withNames(notes);
+    res.json({
+      data: {
+        notes: named.map((note) => ({ ...note, relation: relationOf(note, id), isAta: Boolean((note as { demandsExtractedAt?: Date }).demandsExtractedAt) })),
+        messages: messages.map((message) => ({
+          _id: String(message._id),
+          spaceId: String(message.spaceId),
+          spaceName: spaces.find((space) => String(space._id) === String(message.spaceId))?.name || "",
+          authorName: authors.find((user) => String(user._id) === String(message.authorId))?.name || "",
+          text: message.text,
+          createdAt: message.createdAt,
+        })),
+      },
+    });
   } catch (error) {
     next(error);
   }

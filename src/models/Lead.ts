@@ -34,7 +34,10 @@ export interface ILead extends Document {
   /** Quem criou a negociação (não muda). */
   createdBy?: Types.ObjectId;
   name: string;
+  /** Contato principal: sempre o primeiro de `contactIds` (mantido para o código que lê um só). */
   contactId?: Types.ObjectId;
+  /** Todos os contatos da negociação, o principal primeiro. */
+  contactIds: Types.ObjectId[];
   companyId?: Types.ObjectId;
   /** Nome do contato e da empresa copiados para os cards e buscas. */
   contactName: string;
@@ -114,6 +117,7 @@ const LeadSchema = new Schema<ILead>(
     createdBy: { type: Schema.Types.ObjectId, ref: "User" },
     name: { type: String, required: true, trim: true },
     contactId: { type: Schema.Types.ObjectId, ref: "Contact" },
+    contactIds: { type: [{ type: Schema.Types.ObjectId, ref: "Contact" }], default: [] },
     companyId: { type: Schema.Types.ObjectId, ref: "Company" },
     contactName: { type: String, trim: true, default: "" },
     company: { type: String, trim: true, default: "" },
@@ -151,6 +155,17 @@ const LeadSchema = new Schema<ILead>(
 );
 
 LeadSchema.pre("save", function syncDerived() {
+  // Contatos: a lista manda; se só o principal mudou (código antigo), ele entra na frente no lugar do anterior.
+  const listChanged = this.isModified("contactIds");
+  if (listChanged || this.isModified("contactId") || this.isNew) {
+    let ids = [...new Set((this.contactIds || []).map(String))];
+    const primary = this.contactId ? String(this.contactId) : "";
+    if (!listChanged || (this.isNew && !ids.length)) {
+      ids = primary ? [primary, ...ids.slice(this.isNew ? 0 : 1).filter((id) => id !== primary)] : this.isNew ? ids : ids.slice(1);
+    }
+    this.set("contactIds", ids);
+    this.set("contactId", ids[0] || undefined);
+  }
   const productsTotal = (this.products || []).reduce((total, item) => total + (Number(item.price) || 0), 0);
   const value = Math.round((productsTotal + (Number(this.customValue) || 0)) * 100) / 100;
   // Valor zerado limpa a data; se veio `valueSetAt` no body, respeita; senão, marca "agora" ao mudar o valor.
@@ -176,6 +191,7 @@ LeadSchema.pre("save", function syncDerived() {
 
 LeadSchema.index({ ownerId: 1, funnelId: 1 });
 LeadSchema.index({ contactId: 1 });
+LeadSchema.index({ contactIds: 1 });
 LeadSchema.index({ companyId: 1 });
 
 LeadSchema.plugin(tenantPlugin);

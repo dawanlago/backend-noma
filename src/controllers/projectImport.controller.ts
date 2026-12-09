@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 import { isValidObjectId, Types } from "mongoose";
 import Project from "../models/Project";
+import ProjectCardTemplate from "../models/ProjectCardTemplate";
 import Task from "../models/Task";
 import User from "../models/User";
 import { notify } from "../lib/notifications";
@@ -8,16 +9,17 @@ import { syncTask } from "../lib/googleCalendar";
 import { projectScope } from "../lib/projectAccess";
 import { currentOrgId } from "../lib/tenant";
 import {
-  DEMAND_IMPORT_LINK_LABELS,
   DEMAND_IMPORT_MAX_BYTES,
   DEMAND_IMPORT_MAX_ROWS,
   googleSheetCsvUrl,
+  importedTaskFields,
   normalizeDemandRows,
   parseCsv,
   readTableFile,
   sanitizeMapping,
   sanitizeTableRows,
   splitHeader,
+  type ImportTemplate,
   type TableRow,
 } from "../lib/demandImport";
 
@@ -100,6 +102,87 @@ export async function readDemandSheet(req: Request, res: Response, next: NextFun
   }
 }
 
+/**
+ * Modelos que a importação pode aplicar: demandas salvas como modelo ("Usar modelo", em projetos
+ * que o usuário vê) e as demandas dos modelos de cartão (etapas/checklist e descrição).
+ */
+async function importTemplates(req: Request): Promise<ImportTemplate[]> {
+  const projects = await Project.find(projectScope(req)).select("_id name").limit(2000).lean();
+  const projectNames = new Map(projects.map((project) => [String(project._id), project.name]));
+  const [tasks, cards] = await Promise.all([
+    Task.find({ isTemplate: true, projectId: { $in: projects.map((project) => project._id) } })
+      .select("title projectId notes type deliveryType format materialsUrl referenceUrl customFields attachments useStandardCard steps.text")
+      .sort({ title: 1 })
+      .limit(300)
+      .lean(),
+    ProjectCardTemplate.find().select("name phases deliveryType format").sort({ name: 1 }).limit(100).lean(),
+  ]);
+  const fromTasks: ImportTemplate[] = tasks.map((task) => {
+    const projectName = projectNames.get(String(task.projectId)) || "";
+    return {
+      id: `task:${task._id}`,
+      name: projectName ? `${task.title} · ${projectName}` : task.title,
+      keys: [task.title],
+      source: "demand",
+      notes: task.notes || "",
+      type: task.type || "",
+      deliveryType: task.deliveryType || "",
+      format: task.format || "",
+      materialsUrl: task.materialsUrl || "",
+      referenceUrl: task.referenceUrl || "",
+      customFields: (task.customFields || []).map((field) => ({ label: field.label, value: field.value })),
+      attachments: (task.attachments || []).map((file) => ({ name: file.name, url: file.url })),
+      useStandardCard: task.useStandardCard !== false,
+      steps: (task.steps || []).map((step) => step.text).filter(Boolean),
+    };
+  });
+  const fromCards: ImportTemplate[] = cards.flatMap((card) =>
+    (card.phases || []).flatMap((phase, phaseIndex) =>
+      (phase.demands || []).map((demand, demandIndex) => ({
+        id: `card:${card._id}:${phaseIndex}:${demandIndex}`,
+        name: `${demand.title} · ${card.name}`,
+        keys: [demand.title],
+        source: "card" as const,
+        notes: demand.notes || "",
+        type: demand.type || "",
+        deliveryType: card.deliveryType || "",
+        format: card.format || "",
+        materialsUrl: "",
+        referenceUrl: "",
+        customFields: [],
+        attachments: [],
+        useStandardCard: true,
+        steps: (demand.steps || []).filter(Boolean),
+      })),
+    ),
+  );
+  return [...fromTasks, ...fromCards];
+}
+
+/** GET /projects/:id/import/templates — modelos para o seletor "Modelo" da importação. */
+export async function listImportTemplates(req: Request, res: Response, next: NextFunction) {
+  try {
+    const project = await findProject(req);
+    if (!project) return notFound(res);
+    const templates = await importTemplates(req);
+    res.json({
+      data: templates.map((template) => ({
+        id: template.id,
+        name: template.name,
+        source: template.source,
+        stepsCount: template.steps.length,
+        steps: template.steps.slice(0, 20),
+        type: template.type,
+        deliveryType: template.deliveryType,
+        format: template.format,
+        customFields: template.customFields.map((field) => field.label),
+      })),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
 /** Pessoas da empresa que podem ser responsáveis (ativas). */
 async function orgPeople() {
   const orgId = currentOrgId();
@@ -141,33 +224,39 @@ export async function importDemands(req: Request, res: Response, next: NextFunct
     const people = await orgPeople();
     const phases = project.phases.map((phase) => ({ _id: String(phase._id), name: phase.name }));
     const existingTitles = (await Task.find({ projectId: project._id }).select("title").lean()).map((task) => task.title || "");
-    const normalized = normalizeDemandRows(rows, mapping, people, phases, existingTitles);
-    const valid = normalized.filter((row) => !row.errors.length);
+    // Modelo (padrão para todas as linhas) e linhas marcadas na prévia.
+    const templates = mapping.template >= 0 || typeof body.templateId === "string" ? await importTemplates(req) : [];
+    const defaultTemplateId = typeof body.templateId === "string" ? body.templateId : "";
+    if (defaultTemplateId && !templates.some((template) => template.id === defaultTemplateId)) {
+      res.status(400).json({ error: "Modelo de demanda não encontrado." });
+      return;
+    }
+    const selected = Array.isArray(body.selectedLines)
+      ? new Set(body.selectedLines.map((line) => Math.round(Number(line))).filter((line) => Number.isInteger(line) && line > 0))
+      : null;
+    const normalized = normalizeDemandRows(rows, mapping, people, phases, existingTitles, { templates, defaultTemplateId, selected });
+    const ok = normalized.filter((row) => !row.errors.length);
+    const valid = ok.filter((row) => row.selected);
+    const summary = { valid: valid.length, invalid: normalized.length - ok.length, selectable: ok.length };
     if (body.dryRun === true) {
-      res.json({ data: { rows: normalized, valid: valid.length, invalid: normalized.length - valid.length, created: 0 } });
+      res.json({ data: { rows: normalized, ...summary, created: 0 } });
       return;
     }
     if (!valid.length) {
-      res.status(400).json({ error: "Nenhuma linha válida para importar.", data: { rows: normalized } });
+      res.status(400).json({ error: ok.length ? "Marque ao menos uma demanda para importar." : "Nenhuma linha válida para importar.", data: { rows: normalized } });
       return;
     }
+    const byId = new Map(templates.map((template) => [template.id, template]));
+    const defaults = { deliveryType: project.deliveryType || "", format: project.format || "" };
     const created = await Task.insertMany(
       valid.map((row) => ({
-        title: row.title,
-        notes: row.notes,
-        dueDate: row.dueDate,
+        // Modelo + valores da linha (links da planilha viram "Campos adicionados" da demanda).
+        ...importedTaskFields(row, byId.get(row.templateId) || null, defaults),
         ownerId: row.ownerId ? new Types.ObjectId(row.ownerId) : req.user!._id,
         assigneeIds: row.assigneeIds.map((id) => new Types.ObjectId(id)),
         phaseId: row.phaseId ? new Types.ObjectId(row.phaseId) : undefined,
-        steps: row.steps.map((text) => ({ text, done: false })),
-        // Links da planilha viram "Campos adicionados" da demanda (página da demanda e prévia do projeto).
-        customFields: (["briefingUrl", "videosUrl"] as const)
-          .filter((field) => row[field])
-          .map((field) => ({ label: DEMAND_IMPORT_LINK_LABELS[field], value: row[field] })),
         projectId: project._id,
         leadId: project.leadId,
-        deliveryType: project.deliveryType || "",
-        format: project.format || "",
       })),
     );
     // Um aviso por pessoa (não um por demanda).
@@ -184,7 +273,7 @@ export async function importDemands(req: Request, res: Response, next: NextFunct
         link: `/projetos/${project._id}`,
       });
     }
-    res.status(201).json({ data: { rows: normalized, valid: valid.length, invalid: normalized.length - valid.length, created: created.length } });
+    res.status(201).json({ data: { rows: normalized, ...summary, created: created.length } });
     // Google Agenda depois da resposta (só sincroniza quem tem a agenda conectada).
     void (async () => {
       for (const task of created) if (task.dueDate) await syncTask(task as unknown as Parameters<typeof syncTask>[0]);

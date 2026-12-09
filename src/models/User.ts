@@ -38,6 +38,14 @@ export interface IUser extends Document {
     emailReminders: boolean;
     /** Resumo diário de manhã com atividades do dia e atrasadas. */
     dailyDigest: boolean;
+    /** Notas e pareceres publicados nos espaços de que participa. */
+    notesActivity: boolean;
+    /** Mensagens na conversa dos espaços. */
+    spaceChat: boolean;
+    /** Quando alguém menciona a pessoa (@) numa nota ou na conversa. */
+    mentions: boolean;
+    /** Demandas concluídas nos projetos que acompanha. */
+    demandCompleted: boolean;
   };
   /** Último resumo diário enviado (YYYY-MM-DD). */
   lastDigestDate?: string;
@@ -90,6 +98,10 @@ const UserSchema = new Schema<IUser>(
       reminderMinutes: { type: Number, min: 0, max: 7 * 24 * 60, default: 60 },
       emailReminders: { type: Boolean, default: true },
       dailyDigest: { type: Boolean, default: true },
+      notesActivity: { type: Boolean, default: true },
+      spaceChat: { type: Boolean, default: true },
+      mentions: { type: Boolean, default: true },
+      demandCompleted: { type: Boolean, default: true },
     },
     lastDigestDate: { type: String, default: "" },
     resetTokenHash: { type: String, select: false },

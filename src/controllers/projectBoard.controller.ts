@@ -21,6 +21,7 @@ import {
   templateSummary,
   type Recurrence,
 } from "../lib/projectBoard";
+import { labelKey } from "../lib/taskLabels";
 import { applyBody, briefingForLead, detail, leadScope, notifySupervisor } from "./project.controller";
 
 /** Quadro da empresa (cria com as etapas padrão na primeira vez). */
@@ -164,6 +165,17 @@ function templateBody(body: Record<string, unknown>) {
   };
 }
 
+/** Outro modelo de cartão com o mesmo nome (sem acento/caixa): evita modelos repetidos poluindo a lista. */
+export async function templateNameTaken(name: string, exceptId?: string) {
+  const key = labelKey(name);
+  const templates = await ProjectCardTemplate.find().select("name").lean();
+  return templates.find((template) => String(template._id) !== exceptId && labelKey(template.name) === key) || null;
+}
+
+function nameConflict(res: Response, name: string) {
+  res.status(409).json({ error: `Já existe um modelo chamado "${name}". Use outro nome ou renomeie o existente em “Gerenciar modelos”.` });
+}
+
 /** GET /project-card-templates */
 export async function listCardTemplates(_req: Request, res: Response, next: NextFunction) {
   try {
@@ -181,7 +193,9 @@ export async function createCardTemplate(req: Request, res: Response, next: Next
       res.status(400).json({ error: "Informe o nome do modelo." });
       return;
     }
-    const template = await ProjectCardTemplate.create({ name: body.name.trim().slice(0, 120), ...templateBody(body), createdBy: req.user!._id });
+    const name = body.name.trim().slice(0, 120);
+    if (await templateNameTaken(name)) return nameConflict(res, name);
+    const template = await ProjectCardTemplate.create({ name, ...templateBody(body), createdBy: req.user!._id });
     res.status(201).json({ data: template.toObject() });
   } catch (error) {
     next(error);
@@ -201,7 +215,11 @@ export async function updateCardTemplate(req: Request, res: Response, next: Next
       return;
     }
     const body = (req.body || {}) as Record<string, unknown>;
-    if (typeof body.name === "string" && body.name.trim()) template.name = body.name.trim().slice(0, 120);
+    if (typeof body.name === "string" && body.name.trim()) {
+      const name = body.name.trim().slice(0, 120);
+      if (await templateNameTaken(name, String(template._id))) return nameConflict(res, name);
+      template.name = name;
+    }
     const values = templateBody({
       phases: body.phases ?? template.phases,
       recurrence: body.recurrence ?? template.recurrence,
@@ -264,6 +282,7 @@ export async function createTemplateFromProject(req: Request, res: Response, nex
     }
     const body = (req.body || {}) as Record<string, unknown>;
     const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : found.project.name.slice(0, 120);
+    if (await templateNameTaken(name)) return nameConflict(res, name);
     const template = await ProjectCardTemplate.create({ name, ...templateBody(found.shape), createdBy: req.user!._id });
     if (body.hideProject === true && !found.project.hiddenFromBoard) {
       found.project.hiddenFromBoard = true;
@@ -293,6 +312,21 @@ export async function deleteCardTemplate(req: Request, res: Response, next: Next
   }
 }
 
+/** POST /project-card-templates/bulk-delete { ids } — limpeza de modelos repetidos ("Gerenciar modelos"). */
+export async function bulkDeleteCardTemplates(req: Request, res: Response, next: NextFunction) {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((id: unknown) => typeof id === "string" && isValidObjectId(id)).slice(0, 200) : [];
+    if (!ids.length) {
+      res.status(400).json({ error: "Escolha ao menos um modelo." });
+      return;
+    }
+    const result = await ProjectCardTemplate.deleteMany({ _id: { $in: ids } });
+    res.json({ data: { deleted: result.deletedCount } });
+  } catch (error) {
+    next(error);
+  }
+}
+
 /**
  * POST /projects/cards — "Criar cartão": projeto + etapas + demandas do modelo (atividades).
  * Corpo: dados do projeto (name, contactId, companyId, startDate, dueDate, ownerId, supervisorId...),
@@ -307,6 +341,10 @@ export async function createCard(req: Request, res: Response, next: NextFunction
       return;
     }
     const { phases, recurrence, deliveryType, format } = templateBody(body);
+    // "Salvar como modelo" só quando pedido explicitamente; nome repetido não cria um segundo modelo.
+    const save = body.saveAsTemplate && typeof body.saveAsTemplate === "object" ? (body.saveAsTemplate as { name?: unknown; summary?: unknown }) : null;
+    const templateName = save ? (typeof save.name === "string" && save.name.trim() ? save.name.trim() : body.name.trim()).slice(0, 120) : "";
+    if (save && (await templateNameTaken(templateName))) return nameConflict(res, templateName);
     const board = await loadBoard();
     const project = new Project({ ownerId: req.user!._id, createdBy: req.user!._id, boardStageId: board.stages[0]?._id });
 
@@ -333,7 +371,7 @@ export async function createCard(req: Request, res: Response, next: NextFunction
     }
 
     const shape = recurrenceToProject(recurrence);
-    const { leadId: _lead, phases: _phases, recurrence: _recurrence, saveAsTemplate: _save, ...rest } = body;
+    const { leadId: _lead, phases: _phases, recurrence: _recurrence, saveAsTemplate: _save, templateId: _templateId, ...rest } = body;
     await applyBody(req, project, {
       kind: shape.kind,
       durationUnit: shape.durationUnit,
@@ -361,17 +399,17 @@ export async function createCard(req: Request, res: Response, next: NextFunction
           deliveryType: project.deliveryType,
           format: project.format,
           leadId: project.leadId,
+          // Demandas criadas a partir de um modelo nunca viram modelo sozinhas.
+          isTemplate: false,
         })),
       );
     }
 
     let template = null;
-    const save = body.saveAsTemplate as { name?: unknown } | undefined;
-    if (save && typeof save === "object") {
-      const name = typeof save.name === "string" && save.name.trim() ? save.name.trim().slice(0, 120) : project.name;
+    if (save) {
       template = await ProjectCardTemplate.create({
-        name,
-        ...templateBody({ phases, recurrence, deliveryType, format, summary: typeof (save as { summary?: unknown }).summary === "string" ? (save as { summary: string }).summary : "" }),
+        name: templateName,
+        ...templateBody({ phases, recurrence, deliveryType, format, summary: typeof save.summary === "string" ? save.summary : "" }),
         createdBy: req.user!._id,
       });
     }

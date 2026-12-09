@@ -19,6 +19,8 @@ export const MODULES = [
   "briefing",
   "projetos",
   "financeiro",
+  /** Planejamento Estratégico (Gestão): só administradores por padrão (dados financeiros e remuneração). */
+  "planejamento",
   "base",
   "produtos",
   "configuracoes",
