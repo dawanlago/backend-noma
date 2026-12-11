@@ -54,3 +54,65 @@ export function priceInterest(value: number, monthlyRate: number, count: number)
   const payment = (value * i) / (1 - Math.pow(1 + i, -count));
   return Math.round((payment * count - value) * 100) / 100;
 }
+
+/** Parcela editada à mão antes de salvar: vencimento e valor bruto (principal + juros). */
+export interface ScheduleItem {
+  date: string;
+  value: number;
+}
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Divide `total` proporcionalmente aos pesos (centavos que sobram na 1ª parte). */
+function proportional(total: number, weights: number[]): number[] {
+  const totalCents = Math.round(Math.max(0, total) * 100);
+  const sum = weights.reduce((acc, weight) => acc + weight, 0);
+  if (!(sum > 0)) return weights.map((_, index) => (index === 0 ? totalCents / 100 : 0));
+  const parts = weights.map((weight) => Math.floor((totalCents * weight) / sum));
+  parts[0] += totalCents - parts.reduce((acc, part) => acc + part, 0);
+  return parts.map((part) => part / 100);
+}
+
+/**
+ * Parcelas com datas/valores escolhidos pelo usuário. Cada item traz o valor bruto da parcela
+ * (principal + juros); a soma precisa bater com `value + interest` (tolerância de 1 centavo por parcela).
+ * Juros e taxa do cartão são distribuídos proporcionalmente ao valor de cada parcela, então o
+ * total da compra/venda continua igual ao do parcelamento automático.
+ * Devolve `{ error }` quando o cronograma é inválido.
+ */
+export function scheduleInstallments(
+  value: number,
+  interest: number,
+  cardFee: number,
+  schedule: unknown,
+): { parts: InstallmentPart[] } | { error: string } {
+  if (!Array.isArray(schedule) || schedule.length < 1 || schedule.length > 60) return { error: "Informe de 1 a 60 parcelas." };
+  const items: ScheduleItem[] = [];
+  for (const raw of schedule) {
+    const item = (raw || {}) as Record<string, unknown>;
+    const date = String(item.date || "");
+    const amount = Math.round((Number(item.value) || 0) * 100) / 100;
+    if (!ISO_DATE.test(date)) return { error: "Informe a data de cada parcela." };
+    if (!(amount > 0)) return { error: "Cada parcela precisa ter valor maior que zero." };
+    items.push({ date, value: amount });
+  }
+  const gross = Math.round((Math.max(0, value) + Math.max(0, interest)) * 100);
+  const sum = items.reduce((acc, item) => acc + Math.round(item.value * 100), 0);
+  if (Math.abs(sum - gross) > items.length) {
+    return { error: `A soma das parcelas (${(sum / 100).toFixed(2)}) não bate com o total (${(gross / 100).toFixed(2)}).` };
+  }
+  // Pequena diferença de arredondamento: ajusta a 1ª parcela para fechar o total exato.
+  const weights = items.map((item) => Math.round(item.value * 100));
+  weights[0] += gross - sum;
+  const interests = proportional(Math.max(0, interest), weights);
+  const fees = proportional(Math.max(0, cardFee), weights);
+  return {
+    parts: items.map((item, index) => ({
+      number: index + 1,
+      date: item.date,
+      value: Math.round((weights[index] / 100 - interests[index]) * 100) / 100,
+      interest: interests[index],
+      cardFee: fees[index],
+    })),
+  };
+}

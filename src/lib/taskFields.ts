@@ -46,6 +46,84 @@ export interface DemandFields {
   attachments: DemandAttachment[];
   useStandardCard: boolean;
   steps: DemandStep[];
+  editStartDate: string;
+  difficulty: number;
+  clientName: string;
+  videosUrl: string;
+  scriptUrl: string;
+  briefingUrl: string;
+  finalUrl: string;
+}
+
+/** Os quatro links fixos da demanda: vídeos para edição, roteiro, briefing e vídeo final. */
+export const DEMAND_LINK_FIELDS = ["videosUrl", "scriptUrl", "briefingUrl", "finalUrl"] as const;
+export type DemandLinkField = (typeof DEMAND_LINK_FIELDS)[number];
+
+/** Campos extras antigos (importação de planilha) que viram os links fixos. Comparação sem acento/caixa. */
+export const LEGACY_LINK_LABELS: Record<DemandLinkField, string[]> = {
+  videosUrl: ["link dos videos", "links dos videos", "link do video", "videos para edicao", "link dos videos para edicao"],
+  scriptUrl: ["link do roteiro", "roteiro"],
+  briefingUrl: ["link do briefing", "briefing"],
+  finalUrl: ["link da entrega final", "link do video final", "video final", "entrega final"],
+};
+
+function foldLabel(value: string) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Leva os campos extras antigos ("Link do briefing", "Link dos vídeos", "Link da entrega final") para
+ * os links fixos — só quando o link fixo está vazio; o campo extra sai da lista. Puro.
+ */
+export function liftLegacyLinks(
+  links: Partial<Record<DemandLinkField, string>>,
+  customFields: DemandCustomField[] | undefined,
+): { links: Record<DemandLinkField, string>; customFields: DemandCustomField[]; changed: boolean } {
+  const out = Object.fromEntries(DEMAND_LINK_FIELDS.map((field) => [field, links[field] || ""])) as Record<DemandLinkField, string>;
+  const rest: DemandCustomField[] = [];
+  let changed = false;
+  for (const field of customFields || []) {
+    const key = foldLabel(field.label);
+    const target = DEMAND_LINK_FIELDS.find((name) => LEGACY_LINK_LABELS[name].includes(key));
+    if (target && !out[target] && field.value.trim()) {
+      out[target] = field.value.trim();
+      changed = true;
+      continue;
+    }
+    if (target && out[target] === field.value.trim()) {
+      changed = true;
+      continue;
+    }
+    rest.push(field);
+  }
+  return { links: out, customFields: rest, changed };
+}
+
+/** Saída da API: demanda com os links fixos preenchidos a partir dos campos extras antigos. */
+export function withDemandLinks<T extends Partial<Record<DemandLinkField, string>> & { customFields?: DemandCustomField[]; materialsUrl?: string }>(task: T): T {
+  // "Materiais (link)" antigo aparece como "Vídeos para edição" enquanto o link novo estiver vazio.
+  const base = !task.videosUrl && task.materialsUrl ? { ...task, videosUrl: task.materialsUrl } : task;
+  if (!base.customFields?.length) return base;
+  const lifted = liftLegacyLinks(base, base.customFields);
+  return lifted.changed ? { ...base, ...lifted.links, customFields: lifted.customFields } : base;
+}
+
+export function sanitizeDifficulty(value: unknown): number {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return 0;
+  return Math.min(5, Math.max(0, n));
+}
+
+/** Data YYYY-MM-DD ou vazio (valor inválido também vira vazio). */
+export function dateField(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const date = value.slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(`${date}T00:00:00Z`)) ? date : "";
 }
 
 function text(value: unknown, max = MAX_TEXT) {
@@ -216,15 +294,27 @@ export function pickDemandFields(body: Record<string, unknown>): Partial<DemandF
   if (body.attachments !== undefined) out.attachments = sanitizeAttachments(body.attachments);
   if (typeof body.useStandardCard === "boolean") out.useStandardCard = body.useStandardCard;
   if (Array.isArray(body.steps)) out.steps = sanitizeSteps(body.steps);
+  if (body.editStartDate !== undefined) out.editStartDate = dateField(body.editStartDate);
+  if (body.difficulty !== undefined) out.difficulty = sanitizeDifficulty(body.difficulty);
+  if (body.clientName !== undefined) out.clientName = text(body.clientName, 200);
+  for (const field of DEMAND_LINK_FIELDS) if (body[field] !== undefined) out[field] = safeLink(body[field]);
   return out;
 }
 
 /** Aplica os campos de demanda validados na atividade. */
 export function applyDemandFields(
-  task: { set: (values: Record<string, unknown>) => unknown; steps?: StoredStep[] },
+  task: { set: (values: Record<string, unknown>) => unknown; steps?: StoredStep[] } & Partial<Record<DemandLinkField, string>> & {
+      customFields?: DemandCustomField[];
+    },
   body: Record<string, unknown>,
 ) {
   const fields = pickDemandFields(body);
   if (fields.steps) fields.steps = sanitizeSteps(body.steps, task.steps || []);
+  // Campos extras antigos de link passam para os links fixos ao salvar os campos ou os links.
+  if (fields.customFields || DEMAND_LINK_FIELDS.some((field) => fields[field] !== undefined)) {
+    const current = Object.fromEntries(DEMAND_LINK_FIELDS.map((field) => [field, fields[field] ?? task[field] ?? ""]));
+    const lifted = liftLegacyLinks(current, fields.customFields ?? (task.customFields || []).map((field) => ({ label: field.label, value: field.value })));
+    if (lifted.changed) Object.assign(fields, lifted.links, { customFields: lifted.customFields });
+  }
   if (Object.keys(fields).length) task.set(fields);
 }

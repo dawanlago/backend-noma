@@ -27,6 +27,9 @@ import {
   getTemplateShape,
   listCardTemplates,
   moveProject,
+  archiveCards,
+  demandOverview,
+  orderCards,
   saveBoard,
   updateCardTemplate,
 } from "../controllers/projectBoard.controller";
@@ -59,6 +62,10 @@ privateRouter.put("/projects/board", access, saveBoard);
 privateRouter.get("/projects/board/stats", access, boardStats);
 privateRouter.post("/projects/cards", access, createCard);
 privateRouter.post("/projects/:id/move", access, moveProject);
+privateRouter.post("/projects/board/order", access, orderCards);
+privateRouter.post("/projects/board/archive", access, archiveCards);
+// Visão geral: demandas de todos os projetos (admins e quem vê todos os projetos).
+privateRouter.get("/projects/demands/overview", access, demandOverview);
 privateRouter.get("/project-card-templates", access, listCardTemplates);
 privateRouter.post("/project-card-templates", access, createCardTemplate);
 privateRouter.post("/project-card-templates/from-project/:id", access, createTemplateFromProject);

@@ -1,4 +1,5 @@
 import type { Types } from "mongoose";
+import { emitLeadChanges } from "./alerts/events";
 import Contact, { type IContact } from "../models/Contact";
 import Funnel from "../models/Funnel";
 import Lead, { type ILead } from "../models/Lead";
@@ -118,6 +119,8 @@ export async function intakeLead(input: IntakeInput): Promise<IntakeResult> {
     lastContactAt: now,
     history: [{ at: now, text: `Recebida por ${input.actor}`, userName: input.actor }],
   });
+  // Avisos personalizados "Nova negociação" (sem sessão: a empresa vem da negociação).
+  await emitLeadChanges(String(lead.get("orgId")), null, lead);
   if (input.notifyOwner !== false) {
     await notify([lead.ownerId], {
       type: "lead_created",

@@ -3,6 +3,7 @@ import NoteSpace from "../models/NoteSpace";
 import Project from "../models/Project";
 import SpaceMessage from "../models/SpaceMessage";
 import type { ITask } from "../models/Task";
+import { emitDemandFinished } from "./alerts/events";
 import { completionMessage, completionRecipients } from "./noteActivity";
 import { notify, orgAdmins } from "./notifications";
 import { taskLink } from "./taskAccess";
@@ -11,8 +12,9 @@ import { taskLink } from "./taskAccess";
  * Demanda concluída (status/done passou para concluído):
  * 1) avisa no sino o responsável e a supervisão do projeto, os admins e os membros do espaço de avisos
  *    (cada um pode desligar "Demandas concluídas" em Lembretes e avisos);
- * 2) posta "✅ fulano concluiu [código] demanda · projeto" na conversa do espaço escolhido no projeto
- *    ("Avisar conclusões no espaço"; padrão: Espaço Produção).
+ * 2) posta "✅ fulano concluiu código – demanda · projeto" na conversa do espaço escolhido no projeto
+ *    ("Avisar conclusões no espaço"; padrão: Espaço Produção) — é o aviso padrão "responsável (check)";
+ * 3) dispara o evento "Editor finalizou (check)" para os avisos personalizados (lib/alerts).
  * Nunca derruba a ação que concluiu a demanda.
  *
  * Uso nos controllers: guarde `const wasDone = task.done` antes de aplicar o corpo e, depois de salvar,
@@ -32,7 +34,7 @@ export async function completionSpaceOf(project: { completionSpaceId?: unknown; 
 export async function onDemandCompleted(req: Request, task: ITask) {
   try {
     if (!task.projectId || (task as { isTemplate?: boolean }).isTemplate) return;
-    const project = await Project.findById(task.projectId).select("name ownerId supervisorId completionSpaceId completionSpaceOff").lean();
+    const project = await Project.findById(task.projectId).select("name ownerId supervisorId memberIds completionSpaceId completionSpaceOff").lean();
     if (!project) return;
     const actor = req.user!;
     const code = (task as unknown as { code?: string }).code || "";
@@ -49,7 +51,11 @@ export async function onDemandCompleted(req: Request, task: ITask) {
       body: `Projeto "${project.name}"${space ? ` · avisado no ${space.name}` : ""}`,
       link,
       pref: "demandCompleted",
+      // Cada pessoa recebe pelos canais/frequência da aba "Avisos" do espaço (a mensagem já está na conversa).
+      space: space ? { id: space._id, category: "system", noSpacePost: true } : undefined,
     });
+    // Avisos personalizados "Editor finalizou (check)" (sem repetir a mensagem no espaço que já recebeu).
+    await emitDemandFinished(req, task, project as never, actor.name, space ? String(space._id) : undefined);
   } catch (error) {
     console.error("[demanda concluída]", error instanceof Error ? error.message : error);
   }

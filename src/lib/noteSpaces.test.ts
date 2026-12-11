@@ -4,7 +4,10 @@ import {
   canEditNote,
   canManageSpace,
   canSeeNote,
+  canWriteInSpace,
+  isValidInviteEmail,
   newcomers,
+  spaceRoleOf,
   noteVisibilityFilter,
   sanitizeAttachments,
   sanitizeChecklist,
@@ -110,5 +113,47 @@ describe("campos da nota", () => {
       { name: "roteiro.pdf", url: "" },
       { name: "https://drive.google.com/x", url: "https://drive.google.com/x" },
     ]);
+  });
+});
+
+describe("papéis no espaço", () => {
+  const viewer = new Types.ObjectId();
+  const roomy = { memberIds: [member, viewer], viewerIds: [viewer] };
+
+  it("admin da empresa é administrador em todo espaço", () => {
+    expect(spaceRoleOf(roomy, outsider, true)).toBe("admin");
+    expect(canWriteInSpace(roomy, outsider, true)).toBe(true);
+  });
+
+  it("membros antigos (sem viewerIds) continuam podendo editar", () => {
+    expect(spaceRoleOf({ memberIds: [member] }, member, false)).toBe("editor");
+    expect(canWriteInSpace({ memberIds: [member] }, member, false)).toBe(true);
+  });
+
+  it("Só leitura não escreve; quem está fora não tem papel", () => {
+    expect(spaceRoleOf(roomy, viewer, false)).toBe("viewer");
+    expect(canWriteInSpace(roomy, viewer, false)).toBe(false);
+    expect(spaceRoleOf(roomy, outsider, false)).toBeNull();
+    expect(canWriteInSpace(roomy, outsider, false)).toBe(false);
+  });
+
+  it("quem pode editar no espaço edita as páginas compartilhadas dele", () => {
+    const shared = { ownerId: author, shared: true, spaceId: space, shares: [] };
+    const privateNote = { ...shared, shared: false };
+    expect(canEditNote(shared, member, [space])).toBe(true);
+    expect(canEditNote(shared, member, [otherSpace])).toBe(false);
+    expect(canEditNote(privateNote, member, [space])).toBe(false);
+    expect(canEditNote(shared, outsider, [], true)).toBe(true);
+  });
+});
+
+describe("convite por e-mail", () => {
+  it("precisa de @ e ponto", () => {
+    expect(isValidInviteEmail("ana@noma.com")).toBe(true);
+    expect(isValidInviteEmail(" ana@noma.com.br ")).toBe(true);
+    expect(isValidInviteEmail("ana@noma")).toBe(false);
+    expect(isValidInviteEmail("ana.noma.com")).toBe(false);
+    expect(isValidInviteEmail("ana @noma.com")).toBe(false);
+    expect(isValidInviteEmail(undefined)).toBe(false);
   });
 });

@@ -92,3 +92,37 @@ describe("etapas: ordem, responsável e prazo", () => {
     expect(out[1]).toMatchObject({ assigneeId: A, dueDate: "2026-12-01" });
   });
 });
+
+describe("links fixos da demanda", () => {
+  it("campos extras antigos viram links fixos (sem sobrescrever) e saem da lista", async () => {
+    const { liftLegacyLinks, withDemandLinks } = await import("./taskFields");
+    const lifted = liftLegacyLinks({ finalUrl: "https://ja-tinha" }, [
+      { label: "Link do briefing", value: "https://brief" },
+      { label: "Link dos vídeos", value: "https://videos" },
+      { label: "Link da entrega final", value: "https://outro" },
+      { label: "Trilha", value: "Lo-fi" },
+    ]);
+    expect(lifted.links).toEqual({ videosUrl: "https://videos", scriptUrl: "", briefingUrl: "https://brief", finalUrl: "https://ja-tinha" });
+    expect(lifted.customFields).toEqual([
+      { label: "Link da entrega final", value: "https://outro" },
+      { label: "Trilha", value: "Lo-fi" },
+    ]);
+    expect(withDemandLinks({ customFields: [{ label: "Trilha", value: "x" }] })).toEqual({ customFields: [{ label: "Trilha", value: "x" }] });
+  });
+
+  it("novos campos: data da ilha de edição, dificuldade 0–5 e links", () => {
+    expect(pickDemandFields({ editStartDate: "2026-12-01", difficulty: 9, videosUrl: "javascript:alert(1)", scriptUrl: "https://roteiro" })).toEqual({
+      editStartDate: "2026-12-01",
+      difficulty: 5,
+      videosUrl: "",
+      scriptUrl: "https://roteiro",
+    });
+    expect(pickDemandFields({ editStartDate: "ontem", difficulty: -2 })).toEqual({ editStartDate: "", difficulty: 0 });
+  });
+
+  it("salvar os campos extras leva os links antigos para os fixos", () => {
+    const values: Record<string, unknown> = {};
+    applyDemandFields({ set: (next) => Object.assign(values, next), customFields: [] }, { customFields: [{ label: "Link do briefing", value: "https://b" }, { label: "Trilha", value: "x" }] });
+    expect(values).toMatchObject({ briefingUrl: "https://b", customFields: [{ label: "Trilha", value: "x" }] });
+  });
+});

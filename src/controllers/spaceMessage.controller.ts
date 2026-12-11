@@ -8,6 +8,7 @@ import User from "../models/User";
 import { completionSpaceOf } from "../lib/demandCompletion";
 import { mentionRecipients, spaceRecipients } from "../lib/noteActivity";
 import { mentionedUserIds, parseRefs, plainText } from "../lib/noteRefs";
+import { canWriteInSpace } from "../lib/noteSpaces";
 import { notify, orgAdmins } from "../lib/notifications";
 import { projectScope } from "../lib/projectAccess";
 
@@ -26,7 +27,7 @@ async function accessibleSpace(req: Request) {
   if (!isValidObjectId(req.params.id)) return null;
   const filter: Record<string, unknown> = { _id: req.params.id };
   if (!isOrgAdmin(req)) filter.memberIds = req.user!._id;
-  return NoteSpace.findOne(filter).select("name memberIds createdBy mode").lean();
+  return NoteSpace.findOne(filter).select("name memberIds viewerIds createdBy mode").lean();
 }
 
 export const spaceChatLink = (spaceId: unknown) => `/anotacoes?espaco=${String(spaceId)}&aba=conversa`;
@@ -72,6 +73,11 @@ export async function postMessage(req: Request, res: Response, next: NextFunctio
       res.status(404).json({ error: "Espaço não encontrado." });
       return;
     }
+    // Só leitura: lê a conversa, mas não escreve.
+    if (!canWriteInSpace(space, req.user!._id, isOrgAdmin(req))) {
+      res.status(403).json({ error: "Você tem acesso só de leitura neste espaço." });
+      return;
+    }
     const text = typeof req.body?.text === "string" ? req.body.text.trim().slice(0, 4000) : "";
     if (!text) {
       res.status(400).json({ error: "Escreva a mensagem." });
@@ -94,7 +100,7 @@ async function notifyMessage(req: Request, space: { _id: unknown; name: string; 
   const link = spaceChatLink(space._id);
   const body = plainText(message.text);
   if (mentioned.length) {
-    await notify(mentioned, { type: "space_mention", title: `${actor.name} mencionou você na conversa do ${space.name}`, body, link, pref: "mentions" });
+    await notify(mentioned, { type: "space_mention", title: `${actor.name} mencionou você na conversa do ${space.name}`, body, link, pref: "mentions", space: { id: space._id, category: "chat", mention: true } });
   }
   const others = spaceRecipients(space as never, admins, actor._id, mentioned);
   if (!others.length) return;
@@ -103,7 +109,7 @@ async function notifyMessage(req: Request, space: { _id: unknown; name: string; 
   const skip = new Set(pending.map((item) => String(item.userId)));
   await notify(
     others.filter((id) => !skip.has(id)),
-    { type: "space_message", title: `Nova mensagem no ${space.name}`, body: `${actor.name}: ${body}`, link, pref: "spaceChat" },
+    { type: "space_message", title: `Nova mensagem no ${space.name}`, body: `${actor.name}: ${body}`, link, pref: "spaceChat", space: { id: space._id, category: "chat" } },
   );
 }
 

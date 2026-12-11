@@ -4,6 +4,7 @@ import { Types, isValidObjectId } from "mongoose";
 import Contact from "../models/Contact";
 import SpaceMessage from "../models/SpaceMessage";
 import { becamePublished, mentionRecipients, spaceRecipients } from "../lib/noteActivity";
+import { contentChanged, noteSpaceKind, notifyPageEdited } from "../lib/alerts/spaceEvents";
 import { REF_TYPES, mentionedUserIds, newlyMentioned, parseRefs, plainText, relatedNotesFilter, type RefType, type RelatedIds } from "../lib/noteRefs";
 import Lead from "../models/Lead";
 import Note from "../models/Note";
@@ -14,6 +15,8 @@ import Task from "../models/Task";
 import User from "../models/User";
 import {
   canEditNote,
+  canWriteInSpace,
+  editableSpaceIds,
   memberSpaceIds,
   noteVisibilityFilter,
   sanitizeAttachments,
@@ -208,6 +211,7 @@ function listFilters(query: Request["query"]) {
   else if (isValidObjectId(spaceId)) filter.spaceId = spaceId;
   if (query.kind === "nota") filter.kind = { $in: ["nota", null] };
   if (query.kind === "parecer") filter.kind = "parecer";
+  if (query.kind === "documento") filter.kind = "documento";
   if (query.shared === "1") filter.shared = true;
   const and = historyFilter(query as Record<string, unknown>);
   const q = String(query.q || "").trim().slice(0, 100);
@@ -269,14 +273,21 @@ export async function getNote(req: Request, res: Response, next: NextFunction) {
   }
 }
 
-/** Espaço válido para a pessoa colocar uma nota: membro dele (ou admin). Vazio = sem espaço. */
+/**
+ * Espaço válido para a pessoa colocar uma página: admin ou membro que "Pode editar" (quem é Só leitura
+ * não cria páginas nem publica no mural do espaço). Vazio = sem espaço; null = não pode.
+ */
 async function allowedSpaceId(req: Request, value: unknown) {
   if (!value || !isValidObjectId(value)) return undefined;
-  const filter: Record<string, unknown> = { _id: value };
-  if (!isOrgAdmin(req)) filter.memberIds = req.user!._id;
-  const space = await NoteSpace.exists(filter);
-  return space ? space._id : null;
+  const space = await NoteSpace.findById(value).select("memberIds viewerIds").lean();
+  if (!space || !canWriteInSpace(space, req.user!._id, isOrgAdmin(req))) return null;
+  return space._id;
 }
+
+const READ_ONLY_SPACE = "Você não participa deste espaço ou tem acesso só de leitura nele.";
+
+const NOTE_KINDS = ["nota", "parecer", "documento"] as const;
+const kindOf = (value: unknown) => (NOTE_KINDS.includes(value as (typeof NOTE_KINDS)[number]) ? (value as (typeof NOTE_KINDS)[number]) : "nota");
 
 async function ownedGroupId(req: Request, value: unknown) {
   if (!value || !isValidObjectId(value)) return undefined;
@@ -289,10 +300,10 @@ export async function createNote(req: Request, res: Response, next: NextFunction
     const groupId = await ownedGroupId(req, req.body.groupId);
     const spaceId = await allowedSpaceId(req, req.body.spaceId);
     if (spaceId === null) {
-      res.status(400).json({ error: "Você não participa deste espaço." });
+      res.status(403).json({ error: READ_ONLY_SPACE });
       return;
     }
-    const kind = req.body.kind === "parecer" ? "parecer" : "nota";
+    const kind = kindOf(req.body.kind);
     const links = sanitizeLinks(req.body.links);
     if (links.taskIds) links.taskIds = await accessibleTaskIds(req, links.taskIds);
     if (links.leadIds) links.leadIds = await accessibleLeadIds(req, links.leadIds);
@@ -308,7 +319,7 @@ export async function createNote(req: Request, res: Response, next: NextFunction
       review: sanitizeReview(req.body.review),
       links,
       attachments: sanitizeAttachments(req.body.attachments),
-      title: String(req.body.title || (kind === "parecer" ? "Novo parecer" : "Nova anotação")).trim() || "Sem título",
+      title: String(req.body.title || (kind === "parecer" ? "Novo parecer" : kind === "documento" ? "Novo documento" : "Nova página")).trim() || "Sem título",
       content: String(req.body.content || ""),
       refs: parseRefs(String(req.body.content || "")),
       order: -Date.now(),
@@ -340,8 +351,9 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
     const doc = await Note.findOne({ _id: req.params.id, ...(await visibleTo(req)) }).lean();
     if (!doc) return notFound(res);
     const isOwner = String(doc.ownerId) === userId;
-    if (!canEditNote(doc, userId)) {
-      res.status(403).json({ error: "Você só pode visualizar esta anotação." });
+    const editable = isOrgAdmin(req) || !doc.shared || !doc.spaceId ? [] : await editableSpaceIds(userId);
+    if (!canEditNote(doc, userId, editable, isOrgAdmin(req))) {
+      res.status(403).json({ error: "Você só pode visualizar esta página." });
       return;
     }
     const body = req.body || {};
@@ -352,7 +364,7 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
       set.refs = parseRefs(body.content);
     }
     const textChanged = Object.keys(set).length > 0;
-    if (body.kind === "nota" || body.kind === "parecer") set.kind = body.kind;
+    if (NOTE_KINDS.includes(body.kind)) set.kind = body.kind;
     if (body.checklist !== undefined) set.checklist = sanitizeChecklist(body.checklist);
     if (typeof body.syncSteps === "boolean") set.syncSteps = body.syncSteps;
     if (body.review !== undefined) set.review = sanitizeReview(body.review);
@@ -374,7 +386,7 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
       if (body.spaceId !== undefined) {
         const next = await allowedSpaceId(req, body.spaceId);
         if (next === null) {
-          res.status(400).json({ error: "Você não participa deste espaço." });
+          res.status(403).json({ error: READ_ONLY_SPACE });
           return;
         }
         spaceId = next;
@@ -382,6 +394,11 @@ export async function updateNote(req: Request, res: Response, next: NextFunction
         else unset.spaceId = 1;
       }
       const shared = body.shared !== undefined ? body.shared === true : Boolean(doc.shared);
+      // Ligar o compartilhamento publica no espaço: quem é Só leitura nele não publica.
+      if (shared && !doc.shared && spaceId && body.spaceId === undefined && (await allowedSpaceId(req, spaceId)) === null) {
+        res.status(403).json({ error: READ_ONLY_SPACE });
+        return;
+      }
       // Sem espaço não há com quem compartilhar.
       set.shared = Boolean(spaceId) && shared;
     }
@@ -573,7 +590,7 @@ async function notifyNoteActivity(req: Request, before: NoteActivityLike | null,
     const published = becamePublished(before as never, after as never);
     const space = after.spaceId ? await NoteSpace.findById(after.spaceId).select("name memberIds createdBy").lean() : null;
     const admins = await orgAdmins();
-    const what = after.kind === "parecer" ? "um parecer" : "uma nota";
+    const what = after.kind === "parecer" ? "um parecer" : after.kind === "documento" ? "um documento" : "uma nota";
     const link = `/anotacoes/${String(after._id)}`;
     // Quem pode abrir a nota: dono, compartilhados e, se publicada no espaço, membros e admins.
     const viewers = new Set([String(after.ownerId), ...(after.shares || []).map((share) => String(share.userId))]);
@@ -588,8 +605,12 @@ async function notifyNoteActivity(req: Request, before: NoteActivityLike | null,
         body: `"${after.title || "Sem título"}"${after.content ? ` · ${plainText(after.content, 100)}` : ""}`,
         link,
         pref: "mentions",
+        // Nota publicada no espaço: respeita a aba "Avisos" do espaço (Só menções conta aqui).
+        space: after.shared && space ? { id: space._id, category: noteSpaceKind(after, !published), mention: true } : undefined,
       });
     }
+    // Página já publicada que mudou de texto: "Páginas editadas" (padrão: só menções).
+    if (!published && space && after.shared && before?.shared && contentChanged(before, after)) await notifyPageEdited(req, after, space, mentioned);
     if (!published || !space) return;
     await notify(spaceRecipients(space, admins, actor._id, mentioned), {
       type: "note_published",
@@ -597,6 +618,7 @@ async function notifyNoteActivity(req: Request, before: NoteActivityLike | null,
       body: after.title || "Sem título",
       link,
       pref: "notesActivity",
+      space: { id: space._id, category: noteSpaceKind(after), chatText: `📄 ${actor.name} publicou ${what}: ${after.title || "Sem título"}` },
     });
   } catch (error) {
     console.error("[avisos das notas]", error instanceof Error ? error.message : error);

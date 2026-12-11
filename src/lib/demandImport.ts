@@ -7,6 +7,7 @@
  * separadas por ";", link do briefing, link dos vídeos e link da entrega final (http/https) e,
  * opcionalmente, o modelo de demanda de cada linha (coluna "Modelo").
  */
+import { liftLegacyLinks } from "./taskFields";
 import { inflateRawSync } from "node:zlib";
 
 /** Máximo de linhas por importação. */
@@ -529,9 +530,18 @@ export function matchTemplate(value: string, templates: ImportTemplate[]): Impor
  * substituem o campo de mesmo nome do modelo. Nunca vira modelo (isTemplate: false).
  */
 export function importedTaskFields(row: DemandImportRow, template: ImportTemplate | null, defaults: { deliveryType: string; format: string }) {
-  const links = DEMAND_IMPORT_LINK_FIELDS.filter((field) => row[field]).map((field) => ({ label: DEMAND_IMPORT_LINK_LABELS[field], value: row[field] }));
-  const linkLabels = new Set(links.map((field) => fold(field.label)));
-  const customFields = [...(template?.customFields || []).filter((field) => !linkLabels.has(fold(field.label))), ...links].map((field) => ({ label: field.label, value: field.value }));
+  // Links da planilha vão para os links fixos da demanda (briefing, vídeos, vídeo final); os campos
+  // extras de link do modelo também (a planilha tem preferência).
+  const fromTemplate = liftLegacyLinks({}, (template?.customFields || []).map((field) => ({ label: field.label, value: field.value })));
+  const lifted = {
+    links: {
+      ...fromTemplate.links,
+      ...(row.briefingUrl ? { briefingUrl: row.briefingUrl } : {}),
+      ...(row.videosUrl ? { videosUrl: row.videosUrl } : {}),
+      ...(row.finalUrl ? { finalUrl: row.finalUrl } : {}),
+    },
+  };
+  const customFields = fromTemplate.customFields;
   return {
     title: row.title,
     notes: row.notes || template?.notes || "",
@@ -542,6 +552,7 @@ export function importedTaskFields(row: DemandImportRow, template: ImportTemplat
     materialsUrl: template?.materialsUrl || "",
     referenceUrl: template?.referenceUrl || "",
     customFields,
+    ...lifted.links,
     attachments: (template?.attachments || []).map((file) => ({ name: file.name, url: file.url })),
     useStandardCard: template ? template.useStandardCard !== false : true,
     steps: row.steps.map((text) => ({ text, done: false })),

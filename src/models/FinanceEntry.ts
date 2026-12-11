@@ -49,6 +49,12 @@ export interface IFinanceEntry extends Document {
   companyId?: Types.ObjectId;
   /** Lote da importação de planilha que criou o lançamento (permite desfazer a importação). */
   importBatchId?: Types.ObjectId;
+  /** Origem externa (integração): ex.: "contaazul". Junto com `externalId` evita duplicar na sincronização. */
+  externalSource?: string;
+  /** Id do registro no sistema externo (na Conta Azul, o id da parcela). */
+  externalId?: string;
+  /** Última alteração conhecida no sistema externo (para só atualizar o que mudou). */
+  externalUpdatedAt?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -99,6 +105,9 @@ const FinanceEntrySchema = new Schema<IFinanceEntry>(
     contactId: { type: Schema.Types.ObjectId, ref: "Contact" },
     companyId: { type: Schema.Types.ObjectId, ref: "Company" },
     importBatchId: { type: Schema.Types.ObjectId },
+    externalSource: { type: String, trim: true },
+    externalId: { type: String, trim: true },
+    externalUpdatedAt: { type: String },
   },
   { timestamps: true },
 );
@@ -113,6 +122,7 @@ FinanceEntrySchema.index({ recurringId: 1, date: 1 });
 FinanceEntrySchema.index({ leadId: 1, date: 1 });
 FinanceEntrySchema.index({ installmentGroupId: 1, date: 1 });
 FinanceEntrySchema.index({ importBatchId: 1 }, { sparse: true });
+FinanceEntrySchema.index({ externalSource: 1, externalId: 1 }, { partialFilterExpression: { externalId: { $exists: true } } });
 
 FinanceEntrySchema.plugin(tenantPlugin);
 

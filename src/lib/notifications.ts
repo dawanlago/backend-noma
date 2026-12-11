@@ -1,6 +1,7 @@
 import type { Types } from "mongoose";
 import Notification from "../models/Notification";
 import User from "../models/User";
+import { deliverSpaceAlert, type SpaceNotifyInput } from "./alerts/deliver";
 import { emailConfigured, sendMail } from "./email";
 import { currentOrgId } from "./tenant";
 
@@ -13,6 +14,12 @@ export interface NotifyInput {
   email?: boolean;
   /** Preferência que a pessoa pode desligar (Lembretes e avisos): quem desligou não recebe. */
   pref?: NotifyPref;
+  /**
+   * Aviso que vem de um espaço (notas, mural, conversa, pessoas, conclusões): passa pelas preferências
+   * de cada pessoa naquele espaço (aba "Avisos": liga/desliga, tipo, canais e frequência) em vez de ir
+   * direto para o sino. O `email` acima é ignorado — o canal é a pessoa que escolhe.
+   */
+  space?: SpaceNotifyInput;
 }
 
 /** Tipos de aviso que cada pessoa liga/desliga em "Lembretes e avisos". */
@@ -33,6 +40,10 @@ export async function notify(userIds: (Types.ObjectId | string | undefined | nul
       const off = new Set(muted.map((user) => String(user._id)));
       ids = ids.filter((id) => !off.has(id));
       if (!ids.length) return;
+    }
+    if (input.space) {
+      await deliverSpaceAlert(ids, { type: input.type, title: input.title, body: input.body, link: input.link }, input.space);
+      return;
     }
     await Notification.insertMany(ids.map((userId) => ({ userId, type: input.type, title: input.title, body: input.body || "", link: input.link || "" })));
     if (input.email && emailConfigured()) {

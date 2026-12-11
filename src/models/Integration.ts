@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
 import { tenantPlugin } from "../lib/tenant";
 
-export type IntegrationProvider = "zapi" | "assinafy" | "anthropic" | "automation";
+export type IntegrationProvider = "zapi" | "assinafy" | "anthropic" | "automation" | "contaazul";
 
 /**
  * Integração de uma empresa com um serviço externo (Z-API, Assinafy, IA, API de automação).
@@ -24,7 +24,7 @@ export interface IIntegration extends Document {
 
 const IntegrationSchema = new Schema<IIntegration>(
   {
-    provider: { type: String, enum: ["zapi", "assinafy", "anthropic", "automation"], required: true },
+    provider: { type: String, enum: ["zapi", "assinafy", "anthropic", "automation", "contaazul"], required: true },
     enabled: { type: Boolean, default: true },
     config: { type: Schema.Types.Mixed, default: {} },
     secrets: { type: Schema.Types.Mixed, default: {} },

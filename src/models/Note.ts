@@ -29,7 +29,8 @@ export interface INoteDemand {
   registeredAt?: Date;
 }
 
-export type NoteKind = "nota" | "parecer";
+/** "documento" = página de documento (texto longo e/ou arquivo anexado). */
+export type NoteKind = "nota" | "parecer" | "documento";
 
 /** Item do checklist de um parecer. */
 export interface INoteChecklistItem {
@@ -105,7 +106,7 @@ const NoteSchema = new Schema<INote>(
   {
     ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     groupId: { type: Schema.Types.ObjectId, ref: "NoteGroup" },
-    kind: { type: String, enum: ["nota", "parecer"], default: "nota" },
+    kind: { type: String, enum: ["nota", "parecer", "documento"], default: "nota" },
     spaceId: { type: Schema.Types.ObjectId, ref: "NoteSpace" },
     shared: { type: Boolean, default: false },
     checklist: {

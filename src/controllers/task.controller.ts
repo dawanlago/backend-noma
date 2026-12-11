@@ -6,11 +6,17 @@ import Project from "../models/Project";
 import User from "../models/User";
 import { notify } from "../lib/notifications";
 import { onDemandCompleted } from "../lib/demandCompletion";
+import { demandSnapshot, emitChangeRequest, emitDemandChanges } from "../lib/alerts/events";
 import { projectScope } from "../lib/projectAccess";
 import { recordScope } from "../lib/ownership";
 import { removeEvent, syncTask } from "../lib/googleCalendar";
 import { acrossOrgs, currentOrgId } from "../lib/tenant";
-import { MAX_STEPS, applyDemandFields, applyStepChange, reorderSteps, stepText } from "../lib/taskFields";
+import { MAX_STEPS, applyDemandFields, applyStepChange, reorderSteps, stepDueDate, stepText, withDemandLinks } from "../lib/taskFields";
+import { saveTaskAtomic } from "../lib/taskAtomic";
+import { applyDemandTransitions, historyEntry } from "../lib/demandHistory";
+import { CHANGE_LABEL_COLOR, CHANGE_LABEL_NAME, canRequestChange, changeRequestText, planChangeRequest } from "../lib/demandFlow";
+import TaskLabel from "../models/TaskLabel";
+import { labelKey } from "../lib/taskLabels";
 import { stripTaskDocuments } from "../lib/projectMemberAccess";
 import { attachmentsToFiles } from "../lib/fileEntries";
 import { cloudinaryConfig } from "../lib/cloudinary";
@@ -49,6 +55,13 @@ async function validUserId(value: unknown) {
   return (await User.exists({ _id: value })) ? new Types.ObjectId(value) : undefined;
 }
 
+/** Etapas (id e nome) do projeto da demanda. */
+async function projectPhases(projectId: unknown) {
+  if (!projectId) return [];
+  const project = await Project.findById(projectId).select("phases._id phases.name").lean();
+  return (project?.phases || []).map((phase) => ({ _id: phase._id, name: phase.name }));
+}
+
 async function applyBody(req: Request, task: ITask, body: Record<string, unknown>) {
   if (typeof body.title === "string" && body.title.trim()) task.title = body.title.trim();
   if (typeof body.notes === "string") task.notes = body.notes;
@@ -74,8 +87,8 @@ async function applyBody(req: Request, task: ITask, body: Record<string, unknown
   // Etapa: só entre as etapas do projeto da demanda.
   if (body.phaseId !== undefined && task.projectId) {
     const phaseId = typeof body.phaseId === "string" ? body.phaseId : "";
-    const project = await Project.findById(task.projectId).select("phases._id").lean();
-    task.phaseId = project?.phases.some((phase) => String(phase._id) === phaseId) ? new Types.ObjectId(phaseId) : undefined;
+    const phases = await projectPhases(task.projectId);
+    task.phaseId = phases.some((phase) => String(phase._id) === phaseId) ? new Types.ObjectId(phaseId) : undefined;
   }
 }
 
@@ -92,7 +105,7 @@ function keepActorAccess(req: Request, task: ITask) {
 
 /** Saída da API: nomes/fotos; os comentários completos só no detalhe. */
 async function present<T extends { ownerId?: unknown; assigneeIds?: unknown[]; comments?: unknown[] }>(tasks: T[], withComments = false) {
-  const data = await decorateTasks(tasks);
+  const data = (await decorateTasks(tasks)).map((task) => withDemandLinks(task as typeof task & { customFields?: { label: string; value: string }[] }));
   return withComments ? data : data.map(({ comments: _comments, ...rest }) => rest);
 }
 
@@ -182,7 +195,7 @@ export async function getTask(req: Request, res: Response, next: NextFunction) {
         task.files.push({ ...file, uploadedByName: "", createdAt: task.updatedAt || new Date() });
       }
       task.set("attachments", []);
-      await task.save();
+      await saveTaskAtomic(task);
     }
     const [data] = await present([task.toObject()], true);
     // Equipe sem "Documentos e arquivos" no projeto: a demanda vem sem arquivos/anexos/roteiro.
@@ -217,6 +230,7 @@ export async function createTask(req: Request, res: Response, next: NextFunction
     await task.save();
     await syncTask(task);
     await notifyNewMembers(req, task, [req.user!._id]);
+    await emitDemandChanges(req, null, task);
     const [data] = await present([task.toObject()], true);
     res.status(201).json({ data });
   } catch (error) {
@@ -234,7 +248,12 @@ export async function updateTask(req: Request, res: Response, next: NextFunction
     const previousOwner = String(task.ownerId);
     const previousMembers = [task.ownerId, ...task.assigneeIds].map(String);
     const wasDone = task.done;
+    const alertBefore = demandSnapshot(task);
+    const previousPhase = task.phaseId;
     await applyBody(req, task, (req.body || {}) as Record<string, unknown>);
+    // Demanda de projeto: etapa final conclui, sair dela reabre; registro de atividades.
+    const phases = task.projectId ? await projectPhases(task.projectId) : [];
+    applyDemandTransitions(task, phases, { done: wasDone, phaseId: previousPhase }, req.user);
     // Quem passou a própria atividade para outra pessoa continua com acesso.
     if (String(task.ownerId) !== previousOwner && previousOwner === String(req.user!._id)) keepActorAccess(req, task);
     // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.
@@ -243,14 +262,16 @@ export async function updateTask(req: Request, res: Response, next: NextFunction
       task.googleEventId = "";
     }
     const completed = task.isModified("done") || task.isModified("status");
-    await task.save();
-    await syncTask(task);
-    await notifyNewMembers(req, task, previousMembers);
+    // Gravação atômica: sem "No matching document found ... version" quando duas pessoas salvam juntas.
+    const saved = await saveTaskAtomic(task);
+    await syncTask(saved);
+    await notifyNewMembers(req, saved, previousMembers);
     // Atividade concluída numa negociação conta como último contato.
-    if (completed && task.done && task.leadId) await Lead.updateOne({ _id: task.leadId }, { $set: { lastContactAt: new Date() } }, { timestamps: false });
+    if (completed && saved.done && saved.leadId) await Lead.updateOne({ _id: saved.leadId }, { $set: { lastContactAt: new Date() } }, { timestamps: false });
     // Demanda de projeto concluída: avisa a equipe e posta no espaço de avisos do projeto.
-    if (!wasDone && task.done) await onDemandCompleted(req, task);
-    const [data] = await present([task.toObject()], true);
+    if (!wasDone && saved.done) await onDemandCompleted(req, saved);
+    await emitDemandChanges(req, alertBefore, saved);
+    const [data] = await present([saved.toObject()], true);
     res.json({ data });
   } catch (error) {
     next(error);
@@ -272,6 +293,13 @@ export async function deleteTask(req: Request, res: Response, next: NextFunction
   }
 }
 
+/** Atividade atual (depois de uma gravação atômica) ou 404. */
+async function freshOr404(res: Response, id: unknown, message = "Atividade não encontrada.") {
+  const task = await Task.findById(id);
+  if (!task) res.status(404).json({ error: message });
+  return task;
+}
+
 /** POST /tasks/:id/comments { text } */
 export async function addTaskComment(req: Request, res: Response, next: NextFunction) {
   try {
@@ -285,18 +313,26 @@ export async function addTaskComment(req: Request, res: Response, next: NextFunc
       res.status(404).json({ error: "Atividade não encontrada." });
       return;
     }
-    task.comments.push({ userId: req.user!._id, userName: req.user!.name, text, at: new Date() });
-    await task.save();
+    // $push atômico: dois comentários ao mesmo tempo não se perdem.
+    const saved = await Task.findOneAndUpdate(
+      { _id: task._id },
+      { $push: { comments: { userId: req.user!._id, userName: req.user!.name, text, at: new Date() } } },
+      { new: true, runValidators: true },
+    );
+    if (!saved) {
+      res.status(404).json({ error: "Atividade não encontrada." });
+      return;
+    }
     await notify(
-      [task.ownerId, ...task.assigneeIds].filter((id) => String(id) !== String(req.user!._id)),
+      [saved.ownerId, ...saved.assigneeIds].filter((id) => String(id) !== String(req.user!._id)),
       {
         type: "task_comment",
-        title: `${req.user!.name} comentou em: ${task.title}`,
+        title: `${req.user!.name} comentou em: ${saved.title}`,
         body: text.length > 140 ? `${text.slice(0, 140)}…` : text,
-        link: taskLink(task),
+        link: taskLink(saved),
       },
     );
-    const [data] = await present([task.toObject()], true);
+    const [data] = await present([saved.toObject()], true);
     res.status(201).json({ data });
   } catch (error) {
     next(error);
@@ -316,9 +352,8 @@ export async function deleteTaskComment(req: Request, res: Response, next: NextF
       res.status(403).json({ error: "Só quem escreveu pode apagar o comentário." });
       return;
     }
-    comment.deleteOne();
-    await task.save();
-    const [data] = await present([task.toObject()], true);
+    const saved = await Task.findOneAndUpdate({ _id: task._id }, { $pull: { comments: { _id: comment._id } } }, { new: true });
+    const [data] = await present([(saved || task).toObject()], true);
     res.json({ data });
   } catch (error) {
     next(error);
@@ -342,16 +377,20 @@ export async function addTaskStep(req: Request, res: Response, next: NextFunctio
       res.status(400).json({ error: `Limite de ${MAX_STEPS} etapas por demanda.` });
       return;
     }
-    task.steps.push({ text, done: false });
-    await task.save();
-    const [data] = await present([task.toObject()], true);
+    await Task.updateOne({ _id: task._id }, { $push: { steps: { text, done: false } } }, { runValidators: true });
+    const saved = await freshOr404(res, task._id);
+    if (!saved) return;
+    const [data] = await present([saved.toObject()], true);
     res.status(201).json({ data });
   } catch (error) {
     next(error);
   }
 }
 
-/** PATCH /tasks/:id/steps/:stepId { done?, text? } — marcar grava quando e quem (não conclui a demanda). */
+/**
+ * PATCH /tasks/:id/steps/:stepId { done?, text?, dueDate?, assigneeId? } — marcar grava quando e quem
+ * (não conclui a demanda). Gravação atômica na etapa (`steps.$`): não depende da ordem nem da versão.
+ */
 export async function updateTaskStep(req: Request, res: Response, next: NextFunction) {
   try {
     const task = await findAccessibleTask(req, String(req.params.id));
@@ -361,12 +400,12 @@ export async function updateTaskStep(req: Request, res: Response, next: NextFunc
       return;
     }
     const body = (req.body || {}) as Record<string, unknown>;
+    const previousAssignee = step.assigneeId ? String(step.assigneeId) : "";
     const error = applyStepChange(step, body, { _id: req.user!._id, name: req.user!.name });
     if (error) {
       res.status(400).json({ error });
       return;
     }
-    const previousAssignee = step.assigneeId ? String(step.assigneeId) : "";
     if (body.assigneeId !== undefined) {
       if (body.assigneeId === null || body.assigneeId === "") step.assigneeId = undefined;
       else {
@@ -378,18 +417,41 @@ export async function updateTaskStep(req: Request, res: Response, next: NextFunc
         step.assigneeId = assigneeId;
       }
     }
-    await task.save();
+    const $set: Record<string, unknown> = {};
+    const $unset: Record<string, 1> = {};
+    const put = (key: string, value: unknown) => {
+      if (value === undefined) $unset[`steps.$.${key}`] = 1;
+      else $set[`steps.$.${key}`] = value;
+    };
+    if (body.text !== undefined) put("text", step.text);
+    if (body.dueDate !== undefined) put("dueDate", stepDueDate(body.dueDate) ?? "");
+    if (body.done !== undefined) {
+      put("done", step.done);
+      put("doneAt", step.doneAt);
+      put("doneBy", step.doneBy);
+      put("doneByName", step.doneByName || "");
+    }
+    if (body.assigneeId !== undefined) put("assigneeId", step.assigneeId);
+    if (Object.keys($set).length || Object.keys($unset).length) {
+      await Task.updateOne(
+        { _id: task._id, "steps._id": step._id },
+        { ...(Object.keys($set).length ? { $set } : {}), ...(Object.keys($unset).length ? { $unset } : {}) },
+        { runValidators: true },
+      );
+    }
+    const saved = await freshOr404(res, task._id, "Etapa não encontrada.");
+    if (!saved) return;
     const assignee = step.assigneeId ? String(step.assigneeId) : "";
     if (assignee && assignee !== previousAssignee && assignee !== String(req.user!._id)) {
       await notify([assignee], {
         type: "task_step",
         title: `Etapa para você: ${step.text}`,
-        body: `Demanda "${task.title}"${step.dueDate ? ` · prazo ${step.dueDate.split("-").reverse().join("/")}` : ""} · por ${req.user!.name}.`,
-        link: taskLink(task),
+        body: `Demanda "${saved.title}"${step.dueDate ? ` · prazo ${step.dueDate.split("-").reverse().join("/")}` : ""} · por ${req.user!.name}.`,
+        link: taskLink(saved),
         pref: "mentions",
       });
     }
-    const [data] = await present([task.toObject()], true);
+    const [data] = await present([saved.toObject()], true);
     res.json({ data });
   } catch (error) {
     next(error);
@@ -405,9 +467,10 @@ export async function deleteTaskStep(req: Request, res: Response, next: NextFunc
       res.status(404).json({ error: "Etapa não encontrada." });
       return;
     }
-    step.deleteOne();
-    await task.save();
-    const [data] = await present([task.toObject()], true);
+    await Task.updateOne({ _id: task._id }, { $pull: { steps: { _id: step._id } } });
+    const saved = await freshOr404(res, task._id);
+    if (!saved) return;
+    const [data] = await present([saved.toObject()], true);
     res.json({ data });
   } catch (error) {
     next(error);
@@ -428,8 +491,88 @@ export async function reorderTaskSteps(req: Request, res: Response, next: NextFu
       return;
     }
     task.set("steps", ordered);
-    await task.save();
-    const [data] = await present([task.toObject()], true);
+    const saved = await saveTaskAtomic(task);
+    const [data] = await present([saved.toObject()], true);
+    res.json({ data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Etiqueta "Alteração" da empresa (cria se não existir). */
+async function changeLabelId(req: Request) {
+  const labels = await TaskLabel.find().select("name").lean();
+  const found = labels.find((label) => labelKey(label.name) === labelKey(CHANGE_LABEL_NAME));
+  if (found) return String(found._id);
+  const created = await TaskLabel.create({ name: CHANGE_LABEL_NAME, color: CHANGE_LABEL_COLOR, createdBy: req.user!._id });
+  return String(created._id);
+}
+
+/**
+ * POST /tasks/:id/change-request { text, phaseId? } — "Pedir alteração": a demanda volta para a etapa
+ * escolhida (padrão: Edição), ganha a etiqueta "Alteração", soma uma rodada de ajuste, reabre se
+ * estava concluída e o pedido fica guardado como comentário. Avisa o responsável e emite o alerta.
+ */
+export async function requestTaskChange(req: Request, res: Response, next: NextFunction) {
+  try {
+    const task = await findAccessibleTask(req, String(req.params.id));
+    if (!task || !task.projectId) {
+      res.status(404).json({ error: "Demanda não encontrada." });
+      return;
+    }
+    const text = changeRequestText(req.body?.text);
+    const phases = await projectPhases(task.projectId);
+    if (text && !canRequestChange(phases, task.phaseId)) {
+      res.status(400).json({ error: "Esta demanda ainda não pode receber pedido de alteração nesta etapa." });
+      return;
+    }
+    const labelId = text ? await changeLabelId(req) : "";
+    const plan = planChangeRequest(task, phases, { text, targetPhaseId: req.body?.phaseId, changeLabelId: labelId });
+    if ("error" in plan) {
+      res.status(400).json({ error: plan.error });
+      return;
+    }
+    const now = new Date();
+    const $set: Record<string, unknown> = {
+      phaseId: new Types.ObjectId(plan.phaseId),
+      labelIds: plan.labelIds.map((id) => new Types.ObjectId(id)),
+      adjustmentRounds: plan.adjustmentRounds,
+      changeRequestOpen: true,
+      changeRequestAt: now,
+    };
+    const history = [historyEntry("change_request", `pediu alteração · voltou para ${plan.phaseName}`, req.user, now)];
+    if (plan.reopen) {
+      Object.assign($set, { done: false, status: "todo" });
+      history.push(historyEntry("reopened", "reaberta", req.user, now));
+    }
+    const saved = await Task.findOneAndUpdate(
+      { _id: task._id },
+      {
+        $set,
+        ...(plan.reopen ? { $unset: { doneAt: 1 } } : {}),
+        $push: {
+          comments: { userId: req.user!._id, userName: req.user!.name, text: plan.comment, at: now },
+          history: { $each: history, $slice: -200 },
+        },
+      },
+      { new: true, runValidators: true },
+    );
+    if (!saved) {
+      res.status(404).json({ error: "Demanda não encontrada." });
+      return;
+    }
+    await notify(
+      [saved.ownerId, ...saved.assigneeIds].filter((id) => String(id) !== String(req.user!._id)),
+      {
+        type: "task_change_request",
+        title: `Pedido de alteração: ${saved.title}`,
+        body: text.length > 140 ? `${text.slice(0, 140)}…` : text,
+        link: taskLink(saved),
+      },
+    );
+    // Avisos personalizados ("Pedido de alteração"): deduplica por demanda + rodada.
+    await emitChangeRequest(req, saved, undefined, text).catch(() => 0);
+    const [data] = await present([saved.toObject()], true);
     res.json({ data });
   } catch (error) {
     next(error);

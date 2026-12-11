@@ -214,3 +214,87 @@ export function templateSummary(phases: TemplatePhase[], recurrence: Recurrence)
   if (!phases.length) return `Sem etapas nem demandas · ${recurrenceLabel}`;
   return `${phases.length} etapa${phases.length === 1 ? "" : "s"} · ${demands} demanda${demands === 1 ? "" : "s"} · ${recurrenceLabel}`;
 }
+
+/* ---------- Cartões do quadro: complexidade, movimento atômico, ordem manual, overview ---------- */
+
+/** Complexidade do projeto/demanda: inteiro de 0 (não informada) a 5 estrelas. */
+export function sanitizeComplexity(value: unknown) {
+  const number = Math.round(Number(value));
+  return Number.isFinite(number) ? Math.min(5, Math.max(0, number)) : 0;
+}
+
+/**
+ * Atualização atômica ($set/$unset) ao mover o cartão para `target`.
+ * Feita num único findOneAndUpdate (sem doc.save): dois movimentos ao mesmo tempo não dão
+ * VersionError e o último a chegar vence, devolvendo o documento já atualizado.
+ * - entra na etapa de entrega: concluído, `deliveredAt`/`completedAt` = agora (mantém se já estava lá);
+ * - sai da entrega: limpa entrega/conclusão e o arquivamento.
+ */
+export function moveUpdate(
+  current: { status: StatusLike; boardStageId?: unknown; deliveredAt?: Date | null; completedAt?: Date | null },
+  target: BoardStage,
+  stages: BoardStage[],
+  now = new Date(),
+) {
+  const status = statusAfterMove(current.status, target, stages);
+  const $set: Record<string, unknown> = { boardStageId: target._id, status };
+  const $unset: Record<string, 1> = {};
+  const wasDelivered = resolveStageId(current, stages) === String(target._id) && target.done;
+  if (target.done) {
+    $set.deliveredAt = wasDelivered && current.deliveredAt ? current.deliveredAt : now;
+    $set.completedAt = current.completedAt || now;
+  } else {
+    $unset.deliveredAt = 1;
+    $unset.archivedAt = 1;
+    if (status !== "concluido") $unset.completedAt = 1;
+  }
+  return Object.keys($unset).length ? { $set, $unset } : { $set };
+}
+
+/** Ids válidos e sem repetição (ordem manual da coluna: posição = índice). Até 500. */
+export function orderedIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item === "string" && Types.ObjectId.isValid(item) && !seen.has(item)) seen.add(item);
+    if (seen.size >= 500) break;
+  }
+  return [...seen];
+}
+
+/** "2026-12": mês (fuso de São Paulo) em que o cartão foi entregue, para agrupar a etapa final. */
+export function deliveryMonth(date: Date | string | undefined | null) {
+  if (!date) return "";
+  const value = new Date(date);
+  if (Number.isNaN(value.getTime())) return "";
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit" }).format(value).slice(0, 7);
+}
+
+export type OverviewColumn = "prazo" | "andamento" | "alteracao" | "entregues";
+
+/**
+ * Coluna da visão geral de demandas:
+ * - concluída → "entregues";
+ * - com a etiqueta "Alteração" ou rodada de alteração em aberto → "alteracao";
+ * - atrasada ou com prazo até o fim da semana → "prazo";
+ * - demais em aberto → "andamento".
+ */
+export function overviewColumn(
+  task: { done?: boolean; dueDate?: string; inChange?: boolean },
+  weekEnd: string,
+): OverviewColumn {
+  if (task.done) return "entregues";
+  if (task.inChange) return "alteracao";
+  if (task.dueDate && task.dueDate <= weekEnd) return "prazo";
+  return "andamento";
+}
+
+/** Hoje e o domingo desta semana (YYYY-MM-DD, fuso de São Paulo). */
+export function weekWindow(now = new Date()) {
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(now);
+  const [y, m, d] = today.split("-").map(Number);
+  const base = new Date(Date.UTC(y, m - 1, d));
+  const weekday = base.getUTCDay(); // 0 = domingo
+  const end = new Date(Date.UTC(y, m - 1, d + (weekday === 0 ? 0 : 7 - weekday)));
+  return { today, weekEnd: end.toISOString().slice(0, 10) };
+}

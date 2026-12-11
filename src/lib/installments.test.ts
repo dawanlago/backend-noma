@@ -22,3 +22,34 @@ describe("financeiro: parcelamento", () => {
     expect(priceInterest(1000, 0, 12)).toBe(0);
   });
 });
+
+describe("financeiro: parcelas com datas e valores editados", () => {
+  it("usa as datas escolhidas e distribui juros e taxa proporcionalmente, mantendo os totais", async () => {
+    const { scheduleInstallments } = await import("./installments");
+    const result = scheduleInstallments(1000, 100, 50, [
+      { date: "2026-11-10", value: 550 },
+      { date: "2026-12-20", value: 275 },
+      { date: "2027-02-05", value: 275 },
+    ]);
+    if ("error" in result) throw new Error(result.error);
+    expect(result.parts.map((part) => part.date)).toEqual(["2026-11-10", "2026-12-20", "2027-02-05"]);
+    expect(result.parts.map((part) => part.interest)).toEqual([50, 25, 25]);
+    expect(result.parts.map((part) => part.cardFee)).toEqual([25, 12.5, 12.5]);
+    expect(result.parts.map((part) => part.value)).toEqual([500, 250, 250]);
+    const total = result.parts.reduce((sum, part) => sum + part.value + part.interest, 0);
+    expect(Math.round(total * 100) / 100).toBe(1100);
+  });
+
+  it("absorve diferença de centavos na 1ª parcela e recusa somas que não batem", async () => {
+    const { scheduleInstallments } = await import("./installments");
+    const ok = scheduleInstallments(100, 0, 0, [
+      { date: "2026-01-01", value: 33.33 },
+      { date: "2026-02-01", value: 33.33 },
+      { date: "2026-03-01", value: 33.33 },
+    ]);
+    if ("error" in ok) throw new Error(ok.error);
+    expect(ok.parts[0].value).toBe(33.34);
+    expect(scheduleInstallments(100, 0, 0, [{ date: "2026-01-01", value: 90 }])).toHaveProperty("error");
+    expect(scheduleInstallments(100, 0, 0, [{ date: "x", value: 100 }])).toHaveProperty("error");
+  });
+});

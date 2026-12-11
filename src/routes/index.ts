@@ -66,6 +66,7 @@ import {
   deleteTaskComment,
   deleteTaskStep,
   reorderTaskSteps,
+  requestTaskChange,
   getTask,
   listTasks,
   updateTask,
@@ -89,7 +90,7 @@ import {
   updateNote,
 } from "../controllers/note.controller";
 import { dismissNoteDemand, extractNoteDemands, noteDemandsAiAvailable, registerNoteDemand } from "../controllers/noteDemand.controller";
-import { createSpace, deleteSpace, listSpaces, updateSpace } from "../controllers/noteSpace.controller";
+import { addMember, cancelInvite, createSpace, deleteSpace, inviteByEmail, listSpaces, removeMember, updateMember, updateSpace } from "../controllers/noteSpace.controller";
 import { deleteMessage, getCompletionSpace, listMessages, postMessage, setCompletionSpace } from "../controllers/spaceMessage.controller";
 import { createTemplate, deleteTemplate, listTemplates, updateTemplate } from "../controllers/checklistTemplate.controller";
 import {
@@ -189,8 +190,17 @@ import SchedulingLink from "../models/SchedulingLink";
 import { cronTick, testWeeklyReport } from "../controllers/cron.controller";
 import { getPrefs, listNotifications, markRead, updatePrefs } from "../controllers/notification.controller";
 import { requireAdmin, requireAuth, requireModule } from "../middlewares/auth";
-import { googleCallback, googleConnect, googleDisconnect, googleStatus } from "../controllers/google.controller";
+import { googleCallback, googleConnect, googleDisconnect, googleStatus, googleSyncNow, googleWebhook } from "../controllers/google.controller";
 import { listIntegrations, updateIntegration } from "../controllers/integration.controller";
+import {
+  contaAzulCallback,
+  contaAzulConnect,
+  contaAzulStatus,
+  disconnectContaAzul,
+  listContaAzulAccounts,
+  syncContaAzulNow,
+  updateContaAzulOptions,
+} from "../controllers/contaAzul.controller";
 import { chatWithAssistant } from "../controllers/assistant.controller";
 import * as timeRoutes from "./time";
 import * as whatsappRoutes from "./whatsapp";
@@ -200,6 +210,8 @@ import * as mediaRoutes from "./media";
 import * as projectRoutes from "./projects";
 import * as myDashboardRoutes from "./myDashboard";
 import * as planningRoutes from "./planning";
+import * as alertRoutes from "./alerts";
+import * as clientAreaRoutes from "./clientArea";
 
 const router = Router();
 
@@ -229,6 +241,9 @@ router.post("/public/proposals/:token/accept", publicOrg(ProposalLink as never, 
 router.get("/public/scripts/:token", publicOrg(ScriptLink as never, "token", "token"), getPublicScript);
 
 router.get("/google/callback", googleCallback);
+router.get("/contaazul/callback", contaAzulCallback);
+// Avisos do Google Agenda (events.watch): conferidos pelo canal + segredo.
+router.post("/google/webhook", googleWebhook);
 
 // Agendador (Vercel Cron diário + agendador externo a cada 10 min), protegido por CRON_SECRET.
 router.get("/cron/tick", cronTick);
@@ -242,6 +257,8 @@ router.post("/public/schedule/:slug/book", publicOrg(SchedulingLink as never, "s
 router.use(whatsappRoutes.publicRouter);
 router.use(assinafyRoutes.publicRouter);
 router.use(automationRoutes.publicRouter);
+// Área do cliente (link mágico por token, sem login).
+router.use(clientAreaRoutes.publicRouter);
 
 router.use(requireAuth);
 
@@ -253,6 +270,8 @@ router.use(projectRoutes.privateRouter);
 router.use(timeRoutes.privateRouter);
 router.use(myDashboardRoutes.privateRouter);
 router.use(planningRoutes.privateRouter);
+router.use(alertRoutes.privateRouter);
+router.use(clientAreaRoutes.privateRouter);
 
 // Assistente (Claude): consulta CRM, agenda, propostas, contatos e financeiro conforme o acesso de cada um.
 router.post("/assistant/chat", chatWithAssistant);
@@ -260,6 +279,7 @@ router.post("/assistant/chat", chatWithAssistant);
 router.get("/google/status", googleStatus);
 router.get("/google/connect", googleConnect);
 router.delete("/google", googleDisconnect);
+router.post("/google/sync", googleSyncNow);
 
 const settingsAccess = requireModule("configuracoes");
 const baseWrite = requireModule("base", "crm", "financeiro", "formularios");
@@ -376,6 +396,7 @@ router.post("/tasks", createTask);
 router.get("/tasks/:id", getTask);
 router.post("/tasks/:id/comments", addTaskComment);
 router.delete("/tasks/:id/comments/:commentId", deleteTaskComment);
+router.post("/tasks/:id/change-request", requestTaskChange);
 router.post("/tasks/:id/steps", addTaskStep);
 router.patch("/tasks/:id/steps/order", reorderTaskSteps);
 router.post("/tasks/:id/files", taskFiles.add);
@@ -406,6 +427,12 @@ router.get("/note-spaces", notesAccess, listSpaces);
 router.post("/note-spaces", notesAccess, createSpace);
 router.patch("/note-spaces/:id", notesAccess, updateSpace);
 router.delete("/note-spaces/:id", notesAccess, deleteSpace);
+// Pessoas do espaço: papéis (Pode editar / Só leitura) e convites por e-mail.
+router.post("/note-spaces/:id/members", notesAccess, addMember);
+router.patch("/note-spaces/:id/members/:userId", notesAccess, updateMember);
+router.delete("/note-spaces/:id/members/:userId", notesAccess, removeMember);
+router.post("/note-spaces/:id/invites", notesAccess, inviteByEmail);
+router.delete("/note-spaces/:id/invites/:inviteId", notesAccess, cancelInvite);
 // Conversa do espaço (mensagens curtas, sem título) e espaço que recebe as conclusões de demandas do projeto.
 router.get("/note-spaces/:id/messages", notesAccess, listMessages);
 router.post("/note-spaces/:id/messages", notesAccess, postMessage);
@@ -457,6 +484,13 @@ router.put("/finance/distribution/buckets", financeAccess, saveBuckets);
 router.post("/finance/distributions", financeAccess, createDistribution);
 router.post("/finance/bucket-movements", financeAccess, createWithdrawal);
 router.delete("/finance/bucket-movements/:id", financeAccess, deleteMovement);
+// Integração Conta Azul (OAuth por empresa; tokens só no servidor).
+router.get("/contaazul/status", financeAccess, contaAzulStatus);
+router.get("/contaazul/connect", financeAccess, contaAzulConnect);
+router.put("/contaazul/options", financeAccess, updateContaAzulOptions);
+router.get("/contaazul/accounts", financeAccess, listContaAzulAccounts);
+router.post("/contaazul/sync", financeAccess, syncContaAzulNow);
+router.delete("/contaazul", financeAccess, disconnectContaAzul);
 
 router.get("/tools/:tool/documents", listToolDocuments);
 router.post("/tools/:tool/documents", createToolDocument);

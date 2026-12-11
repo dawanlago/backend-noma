@@ -66,6 +66,14 @@ export interface IProject extends Document {
   format: string;
   /** Cartão oculto do quadro (ex.: cartão usado só como modelo). Continua na lista e no link. */
   hiddenFromBoard: boolean;
+  /** Complexidade do projeto (1 a 5 estrelas; 0 = não informada). */
+  complexity: number;
+  /** Ordem manual do cartão dentro da coluna do quadro (menor = mais acima). */
+  position?: number;
+  /** Arquivado do quadro (cartões de etapa final; aparecem só com "Mostrar arquivados"). */
+  archivedAt?: Date;
+  /** Quando entrou na etapa de entrega (agrupa os cartões entregues por mês). */
+  deliveredAt?: Date;
   completedAt?: Date;
   /** Espaço de notas que recebe "✅ fulano concluiu..." (vazio = Espaço Produção; `completionSpaceOff` = não avisar). */
   completionSpaceId?: Types.ObjectId;
@@ -120,6 +128,10 @@ const ProjectSchema = new Schema<IProject>(
     deliveryType: { type: String, trim: true, default: "" },
     format: { type: String, trim: true, default: "" },
     hiddenFromBoard: { type: Boolean, default: false },
+    complexity: { type: Number, min: 0, max: 5, default: 0 },
+    position: { type: Number },
+    archivedAt: { type: Date },
+    deliveredAt: { type: Date },
     completedAt: { type: Date },
     completionSpaceId: { type: Schema.Types.ObjectId, ref: "NoteSpace" },
     completionSpaceOff: { type: Boolean, default: false },

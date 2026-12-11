@@ -54,8 +54,8 @@ export function becamePublished(before: { shared?: boolean; spaceId?: Id } | nul
   return String(before.spaceId) !== String(after.spaceId);
 }
 
-/** "✅ Lai concluiu [P02.12] Natal — ACN · Projeto X" */
+/** "✅ Ícaro concluiu P05.12 – Natal · Projeto X" (formato do aviso "responsável (check)"). */
 export function completionMessage(actorName: string, task: { title: string; code?: string }, projectName: string) {
-  const code = task.code ? `[${task.code}] ` : "";
+  const code = task.code ? `${task.code} – ` : "";
   return `✅ ${actorName || "Alguém"} concluiu ${code}${task.title}${projectName ? ` · ${projectName}` : ""}`;
 }

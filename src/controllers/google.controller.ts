@@ -10,6 +10,7 @@ import {
   syncUpcoming,
   TIME_ZONE,
 } from "../lib/googleCalendar";
+import { ensureWatch, handleNotification, pullChanges, pullIfStale, stopWatch } from "../lib/googleCalendarSync";
 import User from "../models/User";
 
 const STATE_PURPOSE = "google-calendar";
@@ -61,6 +62,9 @@ export async function googleCallback(req: Request, res: Response) {
     await connectUser(userId, refreshToken, email);
     const today = new Intl.DateTimeFormat("en-CA", { timeZone: TIME_ZONE }).format(new Date());
     await syncUpcoming(userId, today);
+    // Sincronização de volta: primeira leitura (obtém o syncToken) e canal de avisos do Google.
+    await pullChanges(userId);
+    await ensureWatch(userId);
     return backToApp(res, "conectado");
   } catch (error) {
     console.error("[google-agenda] conexão:", error instanceof Error ? error.message : error);
@@ -71,8 +75,46 @@ export async function googleCallback(req: Request, res: Response) {
 /** DELETE /google */
 export async function googleDisconnect(req: Request, res: Response, next: NextFunction) {
   try {
+    await stopWatch(String(req.user!._id));
     await disconnectUser(String(req.user!._id));
     res.status(204).send();
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /google/webhook (público: o Google avisa que a agenda de alguém mudou).
+ * Confere canal + segredo e lê as alterações antes de responder (serverless congela depois da resposta);
+ * a leitura é incremental (syncToken), então costuma levar poucos centésimos de segundo.
+ */
+export async function googleWebhook(req: Request, res: Response) {
+  try {
+    await handleNotification({
+      channelId: String(req.headers["x-goog-channel-id"] || ""),
+      channelToken: String(req.headers["x-goog-channel-token"] || ""),
+      resourceState: String(req.headers["x-goog-resource-state"] || ""),
+    });
+  } catch (error) {
+    console.error("[google-agenda] aviso:", error instanceof Error ? error.message : error);
+  }
+  // Sempre 200: o Google só reenvia em erro, e um aviso inválido não deve ser repetido.
+  res.status(200).end();
+}
+
+/** POST /google/sync → lê agora as alterações do Google Agenda de quem está logado (Agenda aberta). */
+export async function googleSyncNow(req: Request, res: Response, next: NextFunction) {
+  try {
+    const userId = String(req.user!._id);
+    const user = await User.findById(userId).select("googleConnectedAt").lean();
+    if (!googleConfigured() || !user?.googleConnectedAt) {
+      res.json({ data: { status: "not_connected", updated: 0, detached: 0 } });
+      return;
+    }
+    const result = await pullIfStale(userId);
+    // Canal de avisos de quem conectou antes desta versão (ou que expirou sem cron).
+    void ensureWatch(userId).catch(() => undefined);
+    res.json({ data: result });
   } catch (error) {
     next(error);
   }

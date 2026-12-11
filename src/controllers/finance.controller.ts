@@ -9,7 +9,7 @@ import RecurringExpense from "../models/RecurringExpense";
 import { ownerScope, recordScope, stripOwner, withOwnerNames } from "../lib/ownership";
 import { computeLateCharge, entryTotal, normalizeRules, todayBR, type LateChargeRules } from "../lib/lateCharge";
 import { getSettings } from "../lib/seedDefaults";
-import { splitInstallments } from "../lib/installments";
+import { scheduleInstallments, splitInstallments, type InstallmentPart } from "../lib/installments";
 import { isCardPayment, normalizeCardSale, rememberCardFee, splitProportional, type CardFeeMemory, type CardSale } from "../lib/cardFee";
 import OptionItem from "../models/OptionItem";
 import {
@@ -74,7 +74,7 @@ async function materializeRecurring(scope: Record<string, unknown>, month: strin
   }
 }
 
-type EntryBody = Partial<IFinanceEntry> & { recurring?: boolean; installments?: number };
+type EntryBody = Partial<IFinanceEntry> & { recurring?: boolean; installments?: number; schedule?: unknown };
 
 /** Juros informados (R$, nunca negativos). */
 function cleanInterest(body: Record<string, unknown>) {
@@ -203,6 +203,12 @@ export async function listEntries(req: Request, res: Response, next: NextFunctio
   try {
     const scope = ownerScope(req);
     const box = cashboxFilter(req);
+    // Parcelas de uma mesma compra/venda (para editar as datas de cada uma).
+    if (typeof req.query.groupId === "string" && isValidObjectId(req.query.groupId)) {
+      const entries = await FinanceEntry.find({ ...recordScope(req), installmentGroupId: req.query.groupId }).sort({ date: 1, "installment.number": 1 }).lean();
+      res.json({ data: await withOwnerNames(entries) });
+      return;
+    }
     if (typeof req.query.leadId === "string" && isValidObjectId(req.query.leadId)) {
       const entries = await FinanceEntry.find({ ...recordScope(req), leadId: req.query.leadId }).sort({ date: 1, createdAt: 1 }).lean();
       res.json({ data: await withOwnerNames(entries) });
@@ -238,7 +244,9 @@ export async function listEntries(req: Request, res: Response, next: NextFunctio
 
 export async function createEntry(req: Request, res: Response, next: NextFunction) {
   try {
-    const { recurring, installments, ...body } = stripOwner(req.body) as EntryBody;
+    const { recurring, installments, schedule, ...body } = stripOwner(req.body) as EntryBody;
+    delete body.externalSource;
+    delete body.externalId;
     cleanSettlementBody(body as Record<string, unknown>);
     cleanInterest(body as Record<string, unknown>);
     delete body.installment;
@@ -253,7 +261,21 @@ export async function createEntry(req: Request, res: Response, next: NextFunctio
     const links = linkUpdates(body as Record<string, unknown>);
     const count = sale.count;
     if (count > 1) {
-      const data = await createInstalledEntries(req, { ...body, cardFee: sale.cardFee, cardFeeRate: sale.cardFeeRate, cardPlan: sale.cardPlan }, links.set, count);
+      // Cronograma editado no formulário (datas/valores de cada parcela).
+      let parts: InstallmentPart[] | undefined;
+      if (Array.isArray(schedule) && schedule.length) {
+        if (schedule.length !== count) {
+          res.status(400).json({ error: "O cronograma precisa ter uma linha por parcela." });
+          return;
+        }
+        const result = scheduleInstallments(Number(body.value) || 0, Number(body.interest) || 0, sale.cardFee, schedule);
+        if ("error" in result) {
+          res.status(400).json({ error: result.error });
+          return;
+        }
+        parts = result.parts;
+      }
+      const data = await createInstalledEntries(req, { ...body, cardFee: sale.cardFee, cardFeeRate: sale.cardFeeRate, cardPlan: sale.cardPlan }, links.set, count, parts);
       await rememberSaleFee(String(body.payment || ""), sale);
       res.status(201).json({ data: data[0], meta: { installments: data } });
       return;
@@ -296,8 +318,14 @@ export async function createEntry(req: Request, res: Response, next: NextFunctio
  * total sem juros e `interest` o total de juros; cada parcela vai para o mês seguinte.
  * A primeira parcela fica com a situação escolhida; as próximas ficam em aberto.
  */
-async function createInstalledEntries(req: Request, body: Partial<IFinanceEntry>, links: Record<string, unknown>, count: number) {
-  const docs = await buildInstalledEntries(req.user!._id, body, links, count, await lateRules());
+async function createInstalledEntries(
+  req: Request,
+  body: Partial<IFinanceEntry>,
+  links: Record<string, unknown>,
+  count: number,
+  parts?: InstallmentPart[],
+) {
+  const docs = await buildInstalledEntries(req.user!._id, body, links, count, await lateRules(), parts);
   if (!docs.length) await new FinanceEntry({ ...body, ownerId: req.user!._id }).validate();
   await Promise.all(docs.map((doc) => doc.validate()));
   const saved = await FinanceEntry.insertMany(docs);
@@ -311,12 +339,15 @@ async function buildInstalledEntries(
   links: Record<string, unknown>,
   count: number,
   rules: LateChargeRules,
+  custom?: InstallmentPart[],
 ) {
   const groupId = new Types.ObjectId();
   const firstDate = typeof body.date === "string" ? body.date : "";
-  const parts = ISO_DATE.test(firstDate)
-    ? splitInstallments(Number(body.value) || 0, Number(body.interest) || 0, count, firstDate, Number(body.cardFee) || 0)
-    : [];
+  const parts =
+    custom ||
+    (ISO_DATE.test(firstDate)
+      ? splitInstallments(Number(body.value) || 0, Number(body.interest) || 0, count, firstDate, Number(body.cardFee) || 0)
+      : []);
   const docs: IFinanceEntry[] = [];
   for (const part of parts) {
     const entry = new FinanceEntry({
@@ -361,6 +392,8 @@ export async function updateEntry(req: Request, res: Response, next: NextFunctio
     delete body.installment;
     delete body.installmentGroupId;
     delete body.importBatchId;
+    delete body.externalSource;
+    delete body.externalId;
     cleanSettlementBody(body as Record<string, unknown>);
     cleanInterest(body as Record<string, unknown>);
     const cardUpdate = cardFieldsUpdate(body as Record<string, unknown>);
@@ -414,7 +447,8 @@ export async function deleteEntry(req: Request, res: Response, next: NextFunctio
       await FinanceEntry.deleteMany({
         ...recordScope(req),
         installmentGroupId: entry.installmentGroupId,
-        date: { $gte: entry.date },
+        // Com datas editadas a ordem é a do número da parcela (não da data).
+        ...(entry.installment?.number ? { "installment.number": { $gte: entry.installment.number } } : { date: { $gte: entry.date } }),
       });
       res.status(204).send();
       return;

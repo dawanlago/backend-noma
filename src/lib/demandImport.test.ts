@@ -335,7 +335,10 @@ describe("link da entrega final", () => {
     );
     expect(ok.finalUrl).toBe("https://www.frame.io/final");
     expect(bad.errors).toEqual([expect.stringMatching(/Link da entrega final inválido/)]);
-    expect(importedTaskFields(ok, null, { deliveryType: "Reels", format: "9:16" }).customFields).toEqual([{ label: "Link da entrega final", value: "https://www.frame.io/final" }]);
+    // O link vai para o link fixo "vídeo final" da demanda (não vira campo extra).
+    const fields = importedTaskFields(ok, null, { deliveryType: "Reels", format: "9:16" });
+    expect(fields.customFields).toEqual([]);
+    expect(fields.finalUrl).toBe("https://www.frame.io/final");
   });
 });
 
@@ -416,11 +419,11 @@ describe("modelo de demanda na importação", () => {
       ],
       isTemplate: false,
     });
-    // Link da planilha substitui o campo de mesmo nome do modelo.
-    expect(first.customFields).toEqual([
-      { label: "Trilha", value: "Lo-fi" },
-      { label: "Link do briefing", value: "https://drive/briefing-1" },
-    ]);
+    // Link da planilha substitui o do modelo e vai para o link fixo da demanda.
+    expect(first.customFields).toEqual([{ label: "Trilha", value: "Lo-fi" }]);
+    expect(first.briefingUrl).toBe("https://drive/briefing-1");
+    // Sem link na planilha: o campo extra de link do modelo também vira link fixo.
+    expect(importedTaskFields(rows[1], template, { deliveryType: "", format: "" }).briefingUrl).toBe("https://modelo/briefing");
     expect(importedTaskFields(rows[1], template, { deliveryType: "", format: "" }).notes).toBe("Texto próprio");
   });
 

@@ -42,11 +42,69 @@ export function canSeeNote(note: NoteLike, userId: Id, memberSpaceIds: Id[], all
   return allSpaces || memberSpaceIds.some((id) => String(id) === String(note.spaceId));
 }
 
-/** Quem escreveu ou quem recebeu compartilhamento individual com permissão de edição. */
-export function canEditNote(note: NoteLike, userId: Id) {
+/**
+ * Quem escreveu, quem recebeu compartilhamento individual com permissão de edição e, numa página
+ * compartilhada com o espaço, quem "Pode editar" nele (`editableSpaceIds`; admins: `allSpaces`).
+ * Espaço, compartilhamento e exclusão continuam só de quem escreveu (ver note.controller).
+ */
+export function canEditNote(note: NoteLike, userId: Id, editableSpaceIds: Id[] = [], allSpaces = false) {
   const me = String(userId);
   if (String(note.ownerId) === me) return true;
-  return (note.shares || []).some((share) => String(share.userId) === me && share.permission === "edit");
+  if ((note.shares || []).some((share) => String(share.userId) === me && share.permission === "edit")) return true;
+  if (!note.shared || !note.spaceId) return false;
+  return allSpaces || editableSpaceIds.some((id) => String(id) === String(note.spaceId));
+}
+
+/* ---------- Pessoas do espaço: papéis e convites ---------- */
+
+export type SpaceRole = "admin" | "editor" | "viewer";
+
+interface SpaceMembersLike {
+  memberIds?: unknown[];
+  viewerIds?: unknown[];
+}
+
+/**
+ * Papel da pessoa no espaço: admin da empresa = "admin" (fixo em todo espaço); membro em `viewerIds` =
+ * "viewer" (Só leitura); demais membros = "editor" (Pode editar). Fora do espaço: null.
+ */
+export function spaceRoleOf(space: SpaceMembersLike, userId: Id, isAdmin: boolean): SpaceRole | null {
+  if (isAdmin) return "admin";
+  const me = String(userId);
+  if (!(space.memberIds || []).some((id) => String(id) === me)) return null;
+  return (space.viewerIds || []).some((id) => String(id) === me) ? "viewer" : "editor";
+}
+
+/** Cria/edita páginas, publica no mural e escreve na conversa: admin ou membro que "Pode editar". */
+export function canWriteInSpace(space: SpaceMembersLike, userId: Id, isAdmin: boolean) {
+  const role = spaceRoleOf(space, userId, isAdmin);
+  return role === "admin" || role === "editor";
+}
+
+/** "Convidar por e-mail": precisa de "@" e de um ponto no domínio. */
+export function isValidInviteEmail(value: unknown) {
+  if (typeof value !== "string") return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+}
+
+/** Ids dos espaços em que a pessoa "Pode editar" (membro e não Só leitura). */
+export async function editableSpaceIds(userId: Id) {
+  const spaces = await NoteSpace.find({ memberIds: userId, viewerIds: { $ne: userId } }).select("_id").lean();
+  return spaces.map((space) => space._id);
+}
+
+/**
+ * Convites pendentes para o e-mail da pessoa (nesta empresa): ela entra nos espaços como Só leitura
+ * e o convite sai da lista. Roda ao abrir os Espaços (é o "aceitar" do convite).
+ */
+export async function acceptSpaceInvites(user: { _id: Id; email?: string }) {
+  const email = String(user.email || "").trim().toLowerCase();
+  if (!email) return 0;
+  const result = await NoteSpace.updateMany(
+    { "invites.email": email },
+    { $addToSet: { memberIds: user._id, viewerIds: user._id, knownIds: user._id }, $pull: { invites: { email } } },
+  );
+  return result.modifiedCount || 0;
 }
 
 /** Admin da empresa ou quem criou o espaço gerencia nome e membros. */

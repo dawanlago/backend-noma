@@ -64,7 +64,7 @@ describe("becamePublished", () => {
 
 describe("completionMessage", () => {
   it("formats with and without code", () => {
-    expect(completionMessage("Lai", { title: "Natal — ACN", code: "P02.12" }, "Projeto X")).toBe("✅ Lai concluiu [P02.12] Natal — ACN · Projeto X");
+    expect(completionMessage("Lai", { title: "Natal — ACN", code: "P02.12" }, "Projeto X")).toBe("✅ Lai concluiu P02.12 – Natal — ACN · Projeto X");
     expect(completionMessage("Lai", { title: "Natal" }, "")).toBe("✅ Lai concluiu Natal");
   });
 });

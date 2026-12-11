@@ -1,6 +1,7 @@
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
 import { tenantPlugin } from "../lib/tenant";
 import { FileEntrySchema, type IFileEntry } from "./fileEntry";
+import { syncStatusFields } from "../lib/taskAtomic";
 
 export type TaskStatus = "todo" | "doing" | "done";
 
@@ -24,6 +25,16 @@ export interface ITaskStep {
   /** Pessoa responsável pela etapa (mencionada) e prazo da etapa (YYYY-MM-DD). */
   assigneeId?: Types.ObjectId;
   dueDate?: string;
+}
+
+/** Registro de atividades da demanda (concluída, reaberta, pedido de alteração, mudança de etapa). */
+export type TaskHistoryKind = "done" | "reopened" | "change_request" | "phase";
+export interface ITaskHistory {
+  kind: TaskHistoryKind;
+  text: string;
+  userId?: Types.ObjectId;
+  userName: string;
+  at: Date;
 }
 
 /**
@@ -58,6 +69,10 @@ export interface ITask extends Document {
   duration: number;
   /** Evento correspondente no Google Agenda do responsável. */
   googleEventId: string;
+  /** Etag do evento na última vez que o Noma escreveu/leu (evita reaplicar a própria alteração). */
+  googleEtag: string;
+  /** Evento apagado no Google: o Noma não recria (sincronização desligada para esta atividade). */
+  googleDetached: boolean;
   /** Empresa (preenchida pelo tenantPlugin). */
   orgId?: Types.ObjectId;
   /** Quando o lembrete já foi enviado (não repete). */
@@ -79,6 +94,20 @@ export interface ITask extends Document {
   isTemplate: boolean;
   /** Etiquetas personalizáveis (TaskLabel) da demanda. */
   labelIds: Types.ObjectId[];
+  /** Demanda: entrou na ilha de edição (YYYY-MM-DD) e dificuldade estimada (0 = sem nota, 1 a 5 estrelas). */
+  editStartDate: string;
+  difficulty: number;
+  /** Cliente da demanda em texto livre (vazio = cliente do projeto). */
+  clientName: string;
+  /** Quatro links fixos da demanda. */
+  videosUrl: string;
+  scriptUrl: string;
+  briefingUrl: string;
+  finalUrl: string;
+  /** Pedido de alteração aberto (sai quando a demanda é concluída). */
+  changeRequestOpen: boolean;
+  changeRequestAt?: Date;
+  history: ITaskHistory[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -119,6 +148,8 @@ const TaskSchema = new Schema<ITask>(
     notes: { type: String, default: "" },
     duration: { type: Number, default: 60, min: 5, max: 1440 },
     googleEventId: { type: String, default: "" },
+    googleEtag: { type: String, default: "" },
+    googleDetached: { type: Boolean, default: false },
     remindedAt: { type: Date },
     deliveryType: { type: String, trim: true, default: "" },
     format: { type: String, trim: true, default: "" },
@@ -138,15 +169,37 @@ const TaskSchema = new Schema<ITask>(
     scriptId: { type: Schema.Types.ObjectId, ref: "ToolDocument" },
     isTemplate: { type: Boolean, default: false },
     labelIds: { type: [{ type: Schema.Types.ObjectId, ref: "TaskLabel" }], default: [] },
+    editStartDate: { type: String, trim: true, default: "", match: /^(\d{4}-\d{2}-\d{2})?$/ },
+    difficulty: { type: Number, min: 0, max: 5, default: 0 },
+    clientName: { type: String, trim: true, default: "" },
+    videosUrl: { type: String, trim: true, default: "" },
+    scriptUrl: { type: String, trim: true, default: "" },
+    briefingUrl: { type: String, trim: true, default: "" },
+    finalUrl: { type: String, trim: true, default: "" },
+    changeRequestOpen: { type: Boolean, default: false },
+    changeRequestAt: { type: Date },
+    history: {
+      type: [
+        new Schema(
+          {
+            kind: { type: String, enum: ["done", "reopened", "change_request", "phase"], required: true },
+            text: { type: String, trim: true, default: "", maxlength: 500 },
+            userId: { type: Schema.Types.ObjectId, ref: "User" },
+            userName: { type: String, trim: true, default: "" },
+            at: { type: Date, default: () => new Date() },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
+    },
   },
   { timestamps: true },
 );
 
 TaskSchema.pre("save", function syncStatus() {
   // `status` e `done` andam juntos: marcar como feito no checklist conclui o compromisso e vice-versa.
-  if (this.isModified("status")) this.done = this.status === "done";
-  else if (this.isModified("done")) this.status = this.done ? "done" : this.status === "done" ? "todo" : this.status;
-  if (this.isModified("done")) this.doneAt = this.done ? new Date() : undefined;
+  syncStatusFields(this);
 });
 
 TaskSchema.index({ ownerId: 1, done: 1, dueDate: 1 });
@@ -154,6 +207,7 @@ TaskSchema.index({ leadId: 1 });
 TaskSchema.index({ assigneeIds: 1, done: 1 });
 TaskSchema.index({ projectId: 1, phaseId: 1 });
 TaskSchema.index({ "steps.assigneeId": 1 });
+TaskSchema.index({ ownerId: 1, googleEventId: 1 });
 
 TaskSchema.plugin(tenantPlugin);
 

@@ -18,11 +18,15 @@ import { canManageMemberAccess, projectScope, projectSections, seesAllProjects }
 import { ALL_SECTIONS, sanitizeMemberAccess, stripHiddenBody, stripProject } from "../lib/projectMemberAccess";
 import { DURATION_UNITS, PROJECT_KINDS, sanitizeDuration, type DurationUnit, type ProjectKind } from "../lib/projectDuration";
 import { decorateTasks, memberOrStepFilter, normalizeAssignees, notifyNewMembers } from "../lib/taskAccess";
+import { saveTaskAtomic } from "../lib/taskAtomic";
+import { applyDemandTransitions } from "../lib/demandHistory";
+import { withDemandLinks } from "../lib/taskFields";
 import { clampPercent, countTasks, progressFromCounts, type TaskCounts } from "../lib/projectProgress";
-import { isRecurrence } from "../lib/projectBoard";
+import { isRecurrence, sanitizeComplexity } from "../lib/projectBoard";
 import { currentOrgId } from "../lib/tenant";
 import { TOOL_MODULES } from "../types";
 import { onDemandCompleted } from "../lib/demandCompletion";
+import { demandSnapshot, emitDemandChanges } from "../lib/alerts/events";
 
 /** Equipe do projeto: só usuários ativos da empresa (até 30), sem repetir. */
 async function validMembers(value: unknown): Promise<Types.ObjectId[]> {
@@ -165,6 +169,7 @@ export async function applyBody(req: Request, project: IProject, input: Record<s
   if (body.briefingId !== undefined) project.briefingId = await resolveLinkedDoc(req, "briefing", body.briefingId, project.briefingId);
   if (body.scriptId !== undefined) project.scriptId = await resolveLinkedDoc(req, "script", body.scriptId, project.scriptId);
   if (typeof body.hiddenFromBoard === "boolean") project.hiddenFromBoard = body.hiddenFromBoard;
+  if (body.complexity !== undefined) project.complexity = sanitizeComplexity(body.complexity);
   let clientChanged = false;
   for (const key of ["contactId", "companyId"] as const) {
     if (body[key] !== undefined) {
@@ -294,7 +299,7 @@ async function findProject(req: Request) {
 /** Demandas com nomes/fotos do responsável e dos membros (sem o texto dos comentários). */
 async function withTaskNames<T extends { ownerId?: unknown; assigneeIds?: unknown[]; comments?: unknown[] }>(tasks: T[]) {
   const data = await decorateTasks(tasks);
-  return data.map(({ comments: _comments, projectPhases: _phases, ...rest }) => rest);
+  return data.map(({ comments: _comments, projectPhases: _phases, ...rest }) => withDemandLinks(rest as typeof rest & { customFields?: { label: string; value: string }[] }));
 }
 
 /** Projeto completo: progresso, demandas e títulos dos documentos ligados. */
@@ -646,6 +651,7 @@ export async function createProjectTask(req: Request, res: Response, next: NextF
     await syncTask(task);
     await notifyAssignee(req, task, project);
     await notifyNewMembers(req, task, [task.ownerId]);
+    await emitDemandChanges(req, null, task);
     const [data] = await withTaskNames([task.toObject()]);
     res.status(201).json({ data });
   } catch (error) {
@@ -668,19 +674,27 @@ export async function updateProjectTask(req: Request, res: Response, next: NextF
     const previousOwner = String(task.ownerId);
     const previousMembers = [task.ownerId, ...task.assigneeIds].map(String);
     const wasDone = task.done;
+    const alertBefore = demandSnapshot(task);
+    const previousPhase = task.phaseId;
     await applyTaskBody(req, task, project, (req.body || {}) as Record<string, unknown>);
+    // Etapa final conclui (e grava a data), sair dela reabre; registro de atividades da demanda.
+    const phases = project.phases.map((phase) => ({ _id: phase._id, name: phase.name }));
+    applyDemandTransitions(task, phases, { done: wasDone, phaseId: previousPhase }, req.user);
     const reassigned = String(task.ownerId) !== previousOwner;
     // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.
     if (reassigned && task.googleEventId) {
       await removeEvent(previousOwner, task.googleEventId);
       task.googleEventId = "";
     }
-    await task.save();
-    await syncTask(task);
-    if (reassigned) await notifyAssignee(req, task, project);
-    await notifyNewMembers(req, task, [...previousMembers, task.ownerId]);
-    if (!wasDone && task.done) await onDemandCompleted(req, task);
-    const [data] = await withTaskNames([task.toObject()]);
+    // Gravação atômica ($set só dos campos alterados): etiquetas/etapas salvas ao mesmo tempo por
+    // outra pessoa não geram mais "No matching document found for id ... version N".
+    const saved = await saveTaskAtomic(task);
+    await syncTask(saved);
+    if (reassigned) await notifyAssignee(req, saved, project);
+    await notifyNewMembers(req, saved, [...previousMembers, saved.ownerId]);
+    if (!wasDone && saved.done) await onDemandCompleted(req, saved);
+    await emitDemandChanges(req, alertBefore, saved);
+    const [data] = await withTaskNames([saved.toObject()]);
     res.json({ data });
   } catch (error) {
     next(error);

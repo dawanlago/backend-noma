@@ -12,6 +12,9 @@ import {
   DEFAULT_BOARD_STAGES,
   buildTemplateTasks,
   isRecurrence,
+  moveUpdate,
+  orderedIds,
+  overviewColumn,
   projectToTemplatePhases,
   recurrenceToProject,
   resolveStageId,
@@ -19,9 +22,12 @@ import {
   sanitizeTemplatePhases,
   statusAfterMove,
   templateSummary,
+  weekWindow,
   type Recurrence,
 } from "../lib/projectBoard";
 import { labelKey } from "../lib/taskLabels";
+import TaskLabel from "../models/TaskLabel";
+import { decorateTasks } from "../lib/taskAccess";
 import { applyBody, briefingForLead, detail, leadScope, notifySupervisor } from "./project.controller";
 
 /** Quadro da empresa (cria com as etapas padrão na primeira vez). */
@@ -123,15 +129,20 @@ export async function boardStats(req: Request, res: Response, next: NextFunction
   }
 }
 
-/** POST /projects/:id/move { stageId } — muda o cartão de etapa (e o status quando entra/sai da entrega). */
+/**
+ * POST /projects/:id/move { stageId, orderedIds? } — muda o cartão de etapa (e o status quando entra/sai
+ * da entrega). Atômico (findOneAndUpdate com $set): vários usuários movendo ao mesmo tempo não dão conflito
+ * de versão; devolve o cartão já atualizado. `orderedIds` (opcional) = ordem manual da coluna de destino.
+ */
 export async function moveProject(req: Request, res: Response, next: NextFunction) {
   try {
     if (!isValidObjectId(req.params.id)) {
       res.status(404).json({ error: "Projeto não encontrado." });
       return;
     }
-    const project = await Project.findOne({ _id: req.params.id, ...projectScope(req) });
-    if (!project) {
+    const scope = { _id: req.params.id, ...projectScope(req) };
+    const current = await Project.findOne(scope).select("status boardStageId deliveredAt completedAt").lean();
+    if (!current) {
       res.status(404).json({ error: "Projeto não encontrado." });
       return;
     }
@@ -141,10 +152,143 @@ export async function moveProject(req: Request, res: Response, next: NextFunctio
       res.status(400).json({ error: "Etapa não encontrada." });
       return;
     }
-    project.boardStageId = target._id;
-    project.status = statusAfterMove(project.status, target, board.stages);
-    await project.save();
-    res.json({ data: { _id: String(project._id), boardStageId: String(target._id), status: project.status, completedAt: project.completedAt } });
+    const ids = orderedIds(req.body?.orderedIds);
+    const index = ids.indexOf(String(current._id));
+    const update = moveUpdate(current, target, board.stages);
+    if (index >= 0) (update.$set as Record<string, unknown>).position = index;
+    const saved = await Project.findOneAndUpdate(scope, update, { new: true, runValidators: true }).lean();
+    if (!saved) {
+      res.status(404).json({ error: "Projeto não encontrado." });
+      return;
+    }
+    if (ids.length) await writeOrder(req, ids);
+    res.json({ data: boardCard(saved) });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Grava a ordem manual (posição = índice) só dos cartões que a pessoa enxerga. */
+async function writeOrder(req: Request, ids: string[]) {
+  const visible = await Project.find({ _id: { $in: ids }, ...projectScope(req) }).select("_id").lean();
+  const allowed = new Set(visible.map((item) => String(item._id)));
+  const ops = ids
+    .map((id, position) => ({ id, position }))
+    .filter((item) => allowed.has(item.id))
+    .map((item) => ({ updateOne: { filter: { _id: new Types.ObjectId(item.id) }, update: { $set: { position: item.position } } } }));
+  if (ops.length) await Project.bulkWrite(ops);
+}
+
+function boardCard(project: { _id: unknown; boardStageId?: unknown; status: string; position?: number; deliveredAt?: Date; completedAt?: Date; archivedAt?: Date }) {
+  return {
+    _id: String(project._id),
+    boardStageId: project.boardStageId ? String(project.boardStageId) : "",
+    status: project.status,
+    position: project.position,
+    deliveredAt: project.deliveredAt,
+    completedAt: project.completedAt,
+    archivedAt: project.archivedAt,
+  };
+}
+
+/** POST /projects/board/order { ids } — ordem manual dos cartões de uma coluna (posição = índice). */
+export async function orderCards(req: Request, res: Response, next: NextFunction) {
+  try {
+    const ids = orderedIds(req.body?.ids);
+    if (!ids.length) {
+      res.status(400).json({ error: "Informe a ordem dos cartões." });
+      return;
+    }
+    await writeOrder(req, ids);
+    res.json({ data: { ids } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /projects/board/archive { ids, archived } — arquiva (ou desarquiva) cartões do quadro.
+ * Só cartões que estão na etapa de entrega podem ser arquivados ("Arquivar mês" manda os do mês).
+ */
+export async function archiveCards(req: Request, res: Response, next: NextFunction) {
+  try {
+    const ids = orderedIds(req.body?.ids);
+    if (!ids.length) {
+      res.status(400).json({ error: "Informe os cartões." });
+      return;
+    }
+    const archived = req.body?.archived !== false;
+    const board = await loadBoard();
+    const projects = await Project.find({ _id: { $in: ids }, ...projectScope(req) }).select("status boardStageId").lean();
+    const done = board.stages.find((stage) => stage.done);
+    const allowed = projects
+      .filter((project) => !archived || (done && resolveStageId(project, board.stages) === String(done._id)))
+      .map((project) => project._id);
+    if (allowed.length) {
+      await Project.updateMany({ _id: { $in: allowed } }, archived ? { $set: { archivedAt: new Date() } } : { $unset: { archivedAt: 1 } });
+    }
+    res.json({ data: { ids: allowed.map(String), archived } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * GET /projects/demands/overview — visão geral de todas as demandas (em aberto e entregues nos últimos
+ * 14 dias) dos projetos, para admins e quem vê todos os projetos. Cada demanda vem com a coluna
+ * (prazo, andamento, alteração, entregues), projeto, responsável, etiquetas, estrelas e rodadas.
+ */
+export async function demandOverview(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!seesAllProjects(req)) {
+      res.status(403).json({ error: "Só quem vê todos os projetos acessa a visão geral." });
+      return;
+    }
+    const since = new Date(Date.now() - 14 * 86400000);
+    const projects = await Project.find({ status: { $ne: "cancelado" } }).select("name clientName status").lean();
+    const projectById = new Map(projects.map((project) => [String(project._id), project]));
+    const tasks = await Task.find({
+      projectId: { $in: projects.map((project) => project._id) },
+      isTemplate: { $ne: true },
+      $or: [{ done: { $ne: true } }, { doneAt: { $gte: since } }],
+    })
+      .select("-comments -files -attachments -customFields -notes -history")
+      .sort({ dueDate: 1, createdAt: 1 })
+      .limit(2000)
+      .lean();
+    const labels = await TaskLabel.find().select("name color").lean();
+    const changeLabels = new Set(labels.filter((label) => labelKey(label.name) === labelKey("Alteração")).map((label) => String(label._id)));
+    const decorated = await decorateTasks(tasks);
+    const { weekEnd, today } = weekWindow();
+    const data = decorated.map(({ projectPhases, ...task }) => {
+      const raw = task as unknown as Record<string, unknown>;
+      const labelIds = ((raw.labelIds as unknown[]) || []).map(String);
+      const rounds = Number(raw.changeRounds ?? raw.adjustmentRounds ?? 0) || 0;
+      const inChange = labelIds.some((id) => changeLabels.has(id)) || raw.changeRequestOpen === true;
+      const project = projectById.get(String(task.projectId));
+      const phase = (projectPhases || []).find((item) => item._id === String(raw.phaseId || ""));
+      return {
+        _id: String(task._id),
+        title: task.title,
+        projectId: String(task.projectId),
+        projectName: project?.name || "",
+        clientName: project?.clientName || "",
+        phaseName: phase?.name || "",
+        ownerId: String(task.ownerId),
+        ownerName: task.ownerName,
+        ownerAvatar: task.ownerAvatar,
+        assignees: task.assignees,
+        dueDate: (raw.dueDate as string) || "",
+        done: Boolean(raw.done),
+        doneAt: raw.doneAt,
+        labelIds,
+        stars: Number(raw.difficulty ?? raw.complexity ?? raw.stars ?? 0) || 0,
+        rounds,
+        late: !raw.done && Boolean(raw.dueDate) && String(raw.dueDate) < today,
+        column: overviewColumn({ done: Boolean(raw.done), dueDate: raw.dueDate as string, inChange }, weekEnd),
+      };
+    });
+    res.json({ data, meta: { today, weekEnd, labels: labels.map((label) => ({ _id: String(label._id), name: label.name, color: label.color })) } });
   } catch (error) {
     next(error);
   }
@@ -346,7 +490,10 @@ export async function createCard(req: Request, res: Response, next: NextFunction
     const templateName = save ? (typeof save.name === "string" && save.name.trim() ? save.name.trim() : body.name.trim()).slice(0, 120) : "";
     if (save && (await templateNameTaken(templateName))) return nameConflict(res, templateName);
     const board = await loadBoard();
-    const project = new Project({ ownerId: req.user!._id, createdBy: req.user!._id, boardStageId: board.stages[0]?._id });
+    // "Adicionar cartão" numa coluna: entra nessa etapa (senão, na primeira); sobe para o topo da coluna.
+    const chosen = board.stages.find((stage) => String(stage._id) === String(body.stageId || "")) || board.stages[0];
+    const project = new Project({ ownerId: req.user!._id, createdBy: req.user!._id, boardStageId: chosen?._id, position: -Date.now() / 1000 });
+    if (chosen?.done) project.deliveredAt = new Date();
 
     // Negociação ganha: liga proposta/briefing e cliente (sem duplicar o projeto da negociação).
     if (typeof body.leadId === "string" && isValidObjectId(body.leadId)) {

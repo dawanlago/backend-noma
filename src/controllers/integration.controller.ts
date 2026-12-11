@@ -10,6 +10,8 @@ const SECRET_KEYS: Record<IntegrationProvider, string[]> = {
   assinafy: ["apiKey"],
   anthropic: ["apiKey"],
   automation: [],
+  // Conta Azul: tokens OAuth gravados só pelo fluxo de conexão (/contaazul/*), nunca por aqui.
+  contaazul: [],
 };
 
 /** Campos de configuração (visíveis) aceitos por integração. */
@@ -18,6 +20,7 @@ const CONFIG_KEYS: Record<IntegrationProvider, string[]> = {
   assinafy: ["accountId", "environment"],
   anthropic: ["model", "bookingPrompt"],
   automation: ["funnelId", "stageId", "ownerId"],
+  contaazul: [],
 };
 
 function providerOf(req: Request, res: Response): IntegrationProvider | null {

@@ -12,7 +12,7 @@ import { open, seal } from "./secretBox";
 const AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const REVOKE_URL = "https://oauth2.googleapis.com/revoke";
-const EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
+export const EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 export const GOOGLE_SCOPES = [
   "openid",
   "email",
@@ -91,7 +91,7 @@ export async function disconnectUser(userId: string) {
 
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
 
-async function accessToken(userId: string): Promise<string | null> {
+export async function accessToken(userId: string): Promise<string | null> {
   const cached = tokenCache.get(userId);
   if (cached && cached.expiresAt > Date.now() + 60_000) return cached.token;
   const user = await User.findById(userId).select("+googleRefreshToken");
@@ -145,7 +145,7 @@ export function eventBody(
   };
 }
 
-async function calendarRequest(token: string, method: string, url: string, body?: unknown) {
+export async function calendarRequest(token: string, method: string, url: string, body?: unknown) {
   return fetch(url, {
     method,
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -159,27 +159,34 @@ async function calendarRequest(token: string, method: string, url: string, body?
  */
 export async function syncTask(task: ITask): Promise<void> {
   if (!env.google) return;
+  // Evento apagado pela pessoa no Google: não recria (ver googleCalendarSync.ts).
+  if (task.googleDetached) return;
   try {
     const ownerId = String(task.ownerId);
     const token = await accessToken(ownerId);
     if (!token) return;
     if (!shouldSync(task)) {
       if (task.googleEventId) await removeEvent(ownerId, task.googleEventId, token);
-      if (task.googleEventId) await Task.updateOne({ _id: task._id }, { googleEventId: "" });
+      if (task.googleEventId) await Task.updateOne({ _id: task._id }, { googleEventId: "", googleEtag: "" }, { timestamps: false });
       return;
     }
     const lead = task.leadId ? await Lead.findById(task.leadId).select("name").lean() : null;
     const body = eventBody(task, lead ? { id: String(lead._id), name: lead.name } : null);
     if (task.googleEventId) {
       const response = await calendarRequest(token, "PATCH", `${EVENTS_URL}/${encodeURIComponent(task.googleEventId)}`, body);
-      if (response.ok) return;
+      if (response.ok) {
+        // Guarda o etag da nossa escrita: quando o Google avisar desta mudança, ela é ignorada.
+        const json = (await response.json().catch(() => ({}))) as { etag?: string };
+        if (json.etag) await Task.updateOne({ _id: task._id }, { googleEtag: json.etag }, { timestamps: false });
+        return;
+      }
       // Evento apagado direto no Google: cria de novo.
       if (response.status !== 404 && response.status !== 410) throw new Error(`Google Agenda respondeu ${response.status}.`);
     }
     const response = await calendarRequest(token, "POST", EVENTS_URL, body);
-    const json = (await response.json().catch(() => ({}))) as { id?: string };
+    const json = (await response.json().catch(() => ({}))) as { id?: string; etag?: string };
     if (!response.ok || !json.id) throw new Error(`Google Agenda respondeu ${response.status}.`);
-    await Task.updateOne({ _id: task._id }, { googleEventId: json.id });
+    await Task.updateOne({ _id: task._id }, { googleEventId: json.id, googleEtag: json.etag || "" }, { timestamps: false });
     task.googleEventId = json.id;
   } catch (error) {
     console.error("[google-agenda] sincronização:", error instanceof Error ? error.message : error);

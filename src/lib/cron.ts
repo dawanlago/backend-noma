@@ -3,7 +3,10 @@ import Lead from "../models/Lead";
 import Organization from "../models/Organization";
 import Task from "../models/Task";
 import User from "../models/User";
+import { runAlertTick } from "./alerts/scan";
 import { localParts, toInstant } from "./availability";
+import { googleCronSync } from "./googleCalendarSync";
+import { contaAzulCronSync } from "./contaAzulSync";
 import { upcomingBirthdays } from "./birthdays";
 import { emailConfigured, sendMail } from "./email";
 import { notify, orgAdmins } from "./notifications";
@@ -232,12 +235,20 @@ async function sendBirthdayNotices(now: number) {
   return sent;
 }
 
-/** Uma rodada do agendador: lembretes, resumo diário, aniversários e relatórios semanais. */
+/** Uma rodada do agendador: lembretes, resumo diário, aniversários, relatórios semanais e avisos dos espaços. */
 export async function runTick(now = Date.now()) {
-  const result = { reminders: 0, digests: 0, reports: 0, birthdays: 0 };
+  const result = { reminders: 0, digests: 0, reports: 0, birthdays: 0, alerts: 0, alertDigests: 0 };
   result.birthdays = await sendBirthdayNotices(now).catch((error) => (console.error("[cron:aniversários]", error), 0));
   result.reminders = await sendReminders(now).catch((error) => (console.error("[cron:lembretes]", error), 0));
   result.digests = await sendDigests(now).catch((error) => (console.error("[cron:resumo]", error), 0));
   result.reports = await sendWeeklyReports(now).catch((error) => (console.error("[cron:relatório]", error), 0));
-  return result;
+  // Avisos dos espaços: prazo chegando/atrasou/follow-up/parada há dias e resumos diário (08:00) e semanal (segunda).
+  const alerts = await runAlertTick(now).catch((error) => (console.error("[cron:avisos]", error), { events: 0, digests: 0 }));
+  result.alerts = alerts.events;
+  result.alertDigests = alerts.digests;
+  // Google Agenda → Noma: renova os canais de aviso e lê o que mudou (rede de segurança dos avisos).
+  const google = await googleCronSync(now).catch((error) => (console.error("[cron:google]", error), null));
+  // Conta Azul → Noma: empresas com sincronização automática ligada (no máximo a cada 6 h).
+  const contaAzul = await contaAzulCronSync(now).catch((error) => (console.error("[cron:conta-azul]", error), 0));
+  return { ...result, google, contaAzul };
 }

@@ -3,13 +3,19 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_BOARD_STAGES,
   buildTemplateTasks,
+  deliveryMonth,
+  moveUpdate,
+  orderedIds,
+  overviewColumn,
   projectToTemplatePhases,
   recurrenceToProject,
   resolveStageId,
   sanitizeStages,
   sanitizeTemplatePhases,
   statusAfterMove,
+  sanitizeComplexity,
   templateSummary,
+  weekWindow,
   type BoardStage,
 } from "./projectBoard";
 
@@ -126,5 +132,61 @@ describe("modelos de cartão: instanciação", () => {
     expect(templateSummary(sanitizeTemplatePhases([{ name: "A", weight: 1, demands: [{ title: "x" }, { title: "y" }] }]), "mensal")).toBe(
       "1 etapa · 2 demandas · mensal",
     );
+  });
+});
+
+describe("quadro de projetos: cartões", () => {
+  it("complexidade de 0 a 5 estrelas", () => {
+    expect(sanitizeComplexity(3)).toBe(3);
+    expect(sanitizeComplexity("4.6")).toBe(5);
+    expect(sanitizeComplexity(9)).toBe(5);
+    expect(sanitizeComplexity(-2)).toBe(0);
+    expect(sanitizeComplexity("x")).toBe(0);
+  });
+
+  it("mover para a entrega: concluído com data de entrega (atômico, sem save)", () => {
+    const now = new Date("2026-12-10T12:00:00Z");
+    const update = moveUpdate({ status: "em_andamento", boardStageId: edicao._id }, entregue, stages, now);
+    expect(update.$set).toMatchObject({ boardStageId: entregue._id, status: "concluido", deliveredAt: now, completedAt: now });
+    expect("$unset" in update).toBe(false);
+  });
+
+  it("já entregue: mantém a data de entrega original", () => {
+    const old = new Date("2026-11-02T12:00:00Z");
+    const update = moveUpdate({ status: "concluido", boardStageId: entregue._id, deliveredAt: old, completedAt: old }, entregue, stages);
+    expect(update.$set.deliveredAt).toBe(old);
+  });
+
+  it("sair da entrega: volta para em andamento e limpa entrega e arquivamento", () => {
+    const update = moveUpdate({ status: "concluido", boardStageId: entregue._id, deliveredAt: new Date() }, edicao, stages);
+    expect(update.$set.status).toBe("em_andamento");
+    expect((update as { $unset: Record<string, 1> }).$unset).toEqual({ deliveredAt: 1, archivedAt: 1, completedAt: 1 });
+  });
+
+  it("ordem manual: ids válidos sem repetição", () => {
+    const a = String(new Types.ObjectId());
+    const b = String(new Types.ObjectId());
+    expect(orderedIds([a, "x", b, a, 3])).toEqual([a, b]);
+    expect(orderedIds("nope")).toEqual([]);
+  });
+
+  it("mês de entrega no fuso de São Paulo", () => {
+    expect(deliveryMonth("2026-12-01T02:00:00Z")).toBe("2026-11");
+    expect(deliveryMonth("2026-12-15T12:00:00Z")).toBe("2026-12");
+    expect(deliveryMonth(undefined)).toBe("");
+  });
+
+  it("visão geral: coluna de cada demanda", () => {
+    expect(overviewColumn({ done: true, inChange: true }, "2026-12-13")).toBe("entregues");
+    expect(overviewColumn({ inChange: true, dueDate: "2026-12-01" }, "2026-12-13")).toBe("alteracao");
+    expect(overviewColumn({ dueDate: "2026-12-01" }, "2026-12-13")).toBe("prazo");
+    expect(overviewColumn({ dueDate: "2026-12-13" }, "2026-12-13")).toBe("prazo");
+    expect(overviewColumn({ dueDate: "2026-12-20" }, "2026-12-13")).toBe("andamento");
+    expect(overviewColumn({}, "2026-12-13")).toBe("andamento");
+  });
+
+  it("semana termina no domingo", () => {
+    expect(weekWindow(new Date("2026-12-10T15:00:00Z"))).toEqual({ today: "2026-12-10", weekEnd: "2026-12-13" });
+    expect(weekWindow(new Date("2026-12-13T15:00:00Z"))).toEqual({ today: "2026-12-13", weekEnd: "2026-12-13" });
   });
 });

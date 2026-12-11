@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from "express";
+import { emitLeadChanges, leadSnapshot } from "../lib/alerts/events";
 import { notify } from "../lib/notifications";
 import { isValidObjectId, Types } from "mongoose";
 import Company from "../models/Company";
@@ -239,6 +240,7 @@ export async function createLead(req: Request, res: Response, next: NextFunction
     lead.history.push({ at: new Date(), text: `Negociação criada em "${stage.name}" (${funnel.name})`, userName: req.user!.name });
     if (stage.kind === "lost" && !(await applyLoss(lead, req.body, req.user!.name))) return lossRequired(res);
     await lead.save();
+    await emitLeadChanges(req, null, lead);
     await respond(res, lead, 201);
   } catch (error) {
     next(error);
@@ -249,6 +251,7 @@ export async function updateLead(req: Request, res: Response, next: NextFunction
   try {
     const lead = await Lead.findOne({ _id: req.params.id, ...recordScope(req) });
     if (!lead) return notFound(res);
+    const alertBefore = leadSnapshot(lead);
     const wasLost = lead.status === "lost";
     applyBody(lead, req.body);
     if (lead.isModified("contactId") || lead.isModified("contactIds") || lead.isModified("companyId") || !lead.name) await syncRelations(lead);
@@ -278,6 +281,7 @@ export async function updateLead(req: Request, res: Response, next: NextFunction
       if (!(await applyLoss(lead, req.body, req.user!.name)) && !wasLost) return lossRequired(res);
     }
     await lead.save();
+    await emitLeadChanges(req, alertBefore, lead);
     await respond(res, lead);
   } catch (error) {
     next(error);
@@ -327,6 +331,7 @@ export async function setLeadStatus(req: Request, res: Response, next: NextFunct
     const lead = await Lead.findOne({ _id: req.params.id, ...recordScope(req) });
     if (!lead) return notFound(res);
     if (status === "lost" && !(typeof req.body.lostReason === "string" && req.body.lostReason.trim())) return lossRequired(res);
+    const alertBefore = leadSnapshot(lead);
     const funnel = await Funnel.findById(lead.funnelId);
     const stage = funnel ? (status === "open" ? firstOpenStage(funnel.stages) : firstStageOfKind(funnel.stages, status)) : undefined;
     if (stage && funnel) {
@@ -340,6 +345,7 @@ export async function setLeadStatus(req: Request, res: Response, next: NextFunct
     lead.status = status;
     if (status === "lost") await applyLoss(lead, req.body, req.user!.name);
     await lead.save();
+    await emitLeadChanges(req, alertBefore, lead);
     await respond(res, lead);
   } catch (error) {
     next(error);
