@@ -250,6 +250,7 @@ export async function demandOverview(req: Request, res: Response, next: NextFunc
     const tasks = await Task.find({
       projectId: { $in: projects.map((project) => project._id) },
       isTemplate: { $ne: true },
+      hiddenFromProjectBoard: { $ne: true },
       $or: [{ done: { $ne: true } }, { doneAt: { $gte: since } }],
     })
       .select("-comments -files -attachments -customFields -notes -history")

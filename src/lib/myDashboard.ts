@@ -129,3 +129,50 @@ export function monthBounds(month: unknown, now: Date = new Date()) {
   const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
   return { month: value, first: `${value}-01`, last: `${value}-${String(last).padStart(2, "0")}` };
 }
+
+/* ---------- Visão geral dos projetos (cartão do Meu painel) ---------- */
+
+export interface ProjectOverviewCounts {
+  /** Em aberto com prazo vencido (coluna "Por prazo" da visão geral, parte "Atrasadas"). */
+  late: number;
+  /** Em aberto com prazo até o fim desta semana (domingo), sem as atrasadas. */
+  thisWeek: number;
+  /** Em aberto sem prazo nesta semana. */
+  inProgress: number;
+  /** Em aberto com alteração pedida (etiqueta "Alteração" ou pedido de alteração aberto). */
+  inChange: number;
+  /** Entregues (concluídas) dentro do período do painel. */
+  delivered: number;
+}
+
+interface OverviewTaskLike {
+  done?: boolean;
+  doneAt?: Date | string | null;
+  dueDate?: string;
+  labelIds?: unknown[];
+  changeRequestOpen?: boolean;
+}
+
+/**
+ * Contagem das demandas de projeto por situação, com a mesma regra de colunas da visão geral
+ * (`overviewColumn`): concluída → entregue; alteração pedida → em alteração; prazo até o domingo →
+ * por prazo (atrasada se antes de hoje); o resto → em andamento.
+ */
+export function projectOverviewCounts(
+  tasks: OverviewTaskLike[],
+  opts: { today: string; weekEnd: string; from: Date; to: Date; changeLabelIds: Set<string> },
+): ProjectOverviewCounts {
+  const counts: ProjectOverviewCounts = { late: 0, thisWeek: 0, inProgress: 0, inChange: 0, delivered: 0 };
+  for (const task of tasks) {
+    if (task.done) {
+      if (doneWithin(task, opts.from, opts.to)) counts.delivered += 1;
+      continue;
+    }
+    const inChange = task.changeRequestOpen === true || (task.labelIds || []).some((id) => opts.changeLabelIds.has(String(id)));
+    if (inChange) counts.inChange += 1;
+    else if (task.dueDate && task.dueDate < opts.today) counts.late += 1;
+    else if (task.dueDate && task.dueDate <= opts.weekEnd) counts.thisWeek += 1;
+    else counts.inProgress += 1;
+  }
+  return counts;
+}

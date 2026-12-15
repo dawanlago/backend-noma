@@ -237,7 +237,7 @@ export function videoProgress(input: VideoInput): { step: number; turn: VideoTur
 
 /* ------------------------------ Atenção ------------------------------ */
 
-export type AttentionKind = "script" | "recording" | "delivery" | "meeting";
+export type AttentionKind = "script" | "recording" | "delivery" | "meeting" | "approval";
 
 export interface AttentionItem {
   kind: AttentionKind;
@@ -250,7 +250,7 @@ export interface AttentionItem {
 /** Contagem por aba (badges) e total. */
 export function attentionCounts(items: AttentionItem[]) {
   const by = (kind: AttentionKind) => items.filter((item) => item.kind === kind).length;
-  return { total: items.length, roteiros: by("script"), gravacoes: by("recording"), reunioes: by("meeting"), entregas: by("delivery") };
+  return { total: items.length, roteiros: by("script"), gravacoes: by("recording"), reunioes: by("meeting"), entregas: by("delivery") + by("approval") };
 }
 
 /** Mês (YYYY-MM) de uma data, no fuso do Brasil. */
@@ -267,4 +267,170 @@ export function todayKey(date = new Date()) {
 export function cleanUrl(value: unknown) {
   const text = typeof value === "string" ? value.trim() : "";
   return /^https?:\/\/[^\s"'<>]+$/i.test(text) && text.length <= 2048 ? text : "";
+}
+
+/* ------------------------------ Etapas dos vídeos ------------------------------ */
+
+/**
+ * Etapas configuráveis por área (ex.: Roteiro, Gravação, Edição, Revisão, Entregue).
+ * `kind` liga a etapa aos sinais automáticos antigos (roteiro aprovado, gravação realizada,
+ * entrega para revisar...). `phaseName` liga a etapa a uma etapa dos projetos (pelo nome).
+ * `optional` = etapa extra, só nos vídeos que a escolherem. A última etapa da lista é a de concluído.
+ */
+export const STAGE_KINDS = ["roteiro", "gravacao", "edicao", "revisao", "entregue"] as const;
+export type StageKind = (typeof STAGE_KINDS)[number];
+
+export interface VideoStage {
+  id: string;
+  name: string;
+  clientTurn: boolean;
+  phaseName: string;
+  kind: StageKind | "";
+  optional: boolean;
+}
+export type StageDraft = Omit<VideoStage, "id"> & { id?: string };
+
+const stage = (name: string, kind: StageKind | "", clientTurn = false): StageDraft => ({ name, kind, clientTurn, phaseName: "", optional: false });
+
+export const STAGE_PRESETS: { key: string; name: string; stages: StageDraft[] }[] = [
+  {
+    key: "video",
+    name: "Vídeo completo",
+    stages: [stage("Roteiro", "roteiro"), stage("Gravação", "gravacao"), stage("Edição", "edicao"), stage("Revisão", "revisao", true), stage("Entregue", "entregue")],
+  },
+  { key: "edicao", name: "Só edição", stages: [stage("Material recebido", ""), stage("Edição", "edicao"), stage("Revisão", "revisao", true), stage("Entregue", "entregue")] },
+  { key: "arte", name: "Arte / imagem", stages: [stage("Briefing", "roteiro"), stage("Criação", "edicao"), stage("Aprovação", "revisao", true), stage("Entregue", "entregue")] },
+];
+
+/** Etapas padrão (as cinco de sempre). */
+export function defaultStages(): StageDraft[] {
+  return STAGE_PRESETS[0]!.stages.map((item) => ({ ...item }));
+}
+
+export const MAX_STAGES = 20;
+
+/**
+ * Valida a lista enviada pela equipe: 2 a 20 etapas com nome; `kind` repetido fica só na primeira;
+ * ids só valem se já existiam (os demais viram etapas novas). Devolve a mensagem de erro em texto.
+ */
+export function normalizeStages(input: unknown, existingIds: string[] = []): StageDraft[] | string {
+  if (!Array.isArray(input)) return "Envie a lista de etapas.";
+  const known = new Set(existingIds);
+  const usedKinds = new Set<string>();
+  const usedIds = new Set<string>();
+  const list: StageDraft[] = [];
+  for (const raw of input.slice(0, MAX_STAGES + 1)) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const name = typeof item.name === "string" ? item.name.trim().slice(0, 60) : "";
+    if (!name) continue;
+    let kind: StageKind | "" = typeof item.kind === "string" && (STAGE_KINDS as readonly string[]).includes(item.kind) ? (item.kind as StageKind) : "";
+    if (kind && usedKinds.has(kind)) kind = "";
+    if (kind) usedKinds.add(kind);
+    const id = typeof item.id === "string" && known.has(item.id) && !usedIds.has(item.id) ? item.id : undefined;
+    if (id) usedIds.add(id);
+    list.push({
+      ...(id ? { id } : {}),
+      name,
+      kind,
+      clientTurn: item.clientTurn === true,
+      phaseName: typeof item.phaseName === "string" ? item.phaseName.trim().slice(0, 120) : "",
+      optional: item.optional === true,
+    });
+  }
+  if (list.length > MAX_STAGES) return `Use no máximo ${MAX_STAGES} etapas.`;
+  if (list.length < 2) return "Crie pelo menos duas etapas (a última é a de concluído).";
+  // A última etapa (concluído) vale para todos os vídeos.
+  list[list.length - 1]!.optional = false;
+  return list;
+}
+
+/** Etapas de um vídeo: as escolhidas para ele (na ordem da área) ou as que valem para todos. */
+export function videoStageList(stages: VideoStage[], chosenIds?: string[] | null) {
+  if (chosenIds?.length) {
+    const chosen = new Set(chosenIds);
+    const list = stages.filter((item, index) => chosen.has(item.id) || index === stages.length - 1);
+    if (list.length >= 2) return list;
+  }
+  const list = stages.filter((item) => !item.optional);
+  return list.length ? list : stages;
+}
+
+const foldName = (value: string) => fold(value).trim().replace(/\s+/g, " ");
+
+/**
+ * Etapa automática: concluído (ou passo antigo 4) → última; etapa do projeto ligada (pelo nome) → essa etapa;
+ * senão, a etapa com o `kind` do passo antigo (0–4) ou a anterior mais próxima; senão a primeira.
+ */
+export function autoStageId(list: VideoStage[], input: { phaseName?: string | null; legacyStep: number; done?: boolean }) {
+  if (!list.length) return "";
+  if (input.done || input.legacyStep >= 4) return list[list.length - 1]!.id;
+  const phase = foldName(input.phaseName || "");
+  if (phase) {
+    const byPhase = list.find((item) => item.phaseName && foldName(item.phaseName) === phase);
+    if (byPhase) return byPhase.id;
+  }
+  const step = Math.max(0, Math.min(4, input.legacyStep));
+  for (let kindIndex = step; kindIndex >= 0; kindIndex -= 1) {
+    const match = list.find((item) => item.kind === STAGE_KINDS[kindIndex]);
+    if (match) return match.id;
+  }
+  return list[0]!.id;
+}
+
+export interface CardPlacement {
+  stageId?: string | null;
+  /** Etapa automática no momento em que o cartão foi colocado (arrastado ou movido por uma decisão). */
+  autoStageId?: string | null;
+}
+
+/**
+ * Onde o cartão aparece: a colocação manual vale enquanto nada novo acontecer
+ * (a etapa automática continua igual à do momento da colocação); depois disso, volta a automática.
+ */
+export function displayStageId(list: VideoStage[], auto: string, placement?: CardPlacement | null) {
+  if (placement?.stageId && list.some((item) => item.id === placement.stageId) && placement.autoStageId === auto) return placement.stageId;
+  return auto;
+}
+
+export type ClientDecision = "approve" | "changes";
+
+/** Aprovado → próxima etapa; ajustes pedidos → etapa anterior (ou a mesma, se for a primeira). */
+export function decisionTarget(list: VideoStage[], fromId: string, decision: ClientDecision) {
+  const index = Math.max(0, list.findIndex((item) => item.id === fromId));
+  const target = decision === "approve" ? Math.min(list.length - 1, index + 1) : Math.max(0, index - 1);
+  return list[target]?.id || fromId;
+}
+
+/** Selo de aprovação do cartão. */
+export type ApprovalState = "aguardando" | "aprovado" | "ajustes";
+export const APPROVAL_STATE_LABELS: Record<ApprovalState, string> = { aguardando: "Aguardando cliente", aprovado: "Aprovado", ajustes: "Ajustes pedidos" };
+
+export function scriptApprovalState(status: ScriptStatus): ApprovalState | null {
+  return status === "aguardando" ? "aguardando" : status === "alteracao" ? "ajustes" : status === "aprovado" ? "aprovado" : null;
+}
+export function deliveryApprovalState(status: DeliveryStatus): ApprovalState {
+  return status === "revisar" ? "aguardando" : status === "ajuste" ? "ajustes" : "aprovado";
+}
+
+/** Algo esperando o cliente ganha; senão vale o último envio/decisão. */
+export function cardApprovalState(items: { state: ApprovalState | null; at?: Date | string | null }[]): ApprovalState | null {
+  const valid = items.filter((item): item is { state: ApprovalState; at?: Date | string | null } => Boolean(item.state));
+  if (!valid.length) return null;
+  if (valid.some((item) => item.state === "aguardando")) return "aguardando";
+  const time = (value?: Date | string | null) => (value ? new Date(value).getTime() || 0 : 0);
+  return [...valid].sort((a, b) => time(b.at) - time(a.at))[0]!.state;
+}
+
+/* ------------------------------ Materiais para aprovar ------------------------------ */
+
+export const APPROVAL_KINDS = ["material", "imagem"] as const;
+export type ApprovalKind = (typeof APPROVAL_KINDS)[number];
+export const APPROVAL_KIND_LABELS: Record<ApprovalKind, string> = { material: "material", imagem: "imagem" };
+/** O que a equipe pode mandar para aprovação a partir do cartão. */
+export const SEND_KINDS = ["roteiro", "video", "material", "imagem"] as const;
+export type SendKind = (typeof SEND_KINDS)[number];
+
+export function canDecideApproval(status: ApprovalState) {
+  return status === "aguardando";
 }

@@ -34,6 +34,7 @@ import {
   updateCardTemplate,
 } from "../controllers/projectBoard.controller";
 import { projectFiles } from "../controllers/entryFiles.controller";
+import { getOverviewColumns, orderProjectTasks, saveOverviewColumns, setOverviewColumnCards } from "../controllers/projectOverview.controller";
 import { importDemands, listImportTemplates, readDemandSheet } from "../controllers/projectImport.controller";
 import { createTaskLabel, deleteTaskLabel, listTaskLabels, updateTaskLabel } from "../controllers/taskLabel.controller";
 import { createProjectUpdate, deleteProjectUpdate, listProjectUpdates } from "../controllers/projectUpdate.controller";
@@ -66,6 +67,10 @@ privateRouter.post("/projects/board/order", access, orderCards);
 privateRouter.post("/projects/board/archive", access, archiveCards);
 // Visão geral: demandas de todos os projetos (admins e quem vê todos os projetos).
 privateRouter.get("/projects/demands/overview", access, demandOverview);
+// Colunas (etapas) personalizáveis da visão geral.
+privateRouter.get("/projects/overview/columns", access, getOverviewColumns);
+privateRouter.put("/projects/overview/columns", access, saveOverviewColumns);
+privateRouter.put("/projects/overview/columns/:columnId/cards", access, setOverviewColumnCards);
 privateRouter.get("/project-card-templates", access, listCardTemplates);
 privateRouter.post("/project-card-templates", access, createCardTemplate);
 privateRouter.post("/project-card-templates/from-project/:id", access, createTemplateFromProject);
@@ -77,6 +82,8 @@ privateRouter.get("/projects/:id/template-shape", access, getTemplateShape);
 privateRouter.patch("/projects/:id", access, updateProject);
 privateRouter.delete("/projects/:id", access, deleteProject);
 privateRouter.post("/projects/:id/tasks", access, createProjectTask);
+// Ordem manual das demandas nas colunas da página do projeto.
+privateRouter.post("/projects/:id/tasks/order", access, orderProjectTasks);
 // Arquivos e links do projeto.
 privateRouter.post("/projects/:id/files", access, projectFiles.add);
 privateRouter.patch("/projects/:id/files/:fileId", access, projectFiles.rename);

@@ -190,6 +190,8 @@ LeadSchema.pre("save", function syncDerived() {
 });
 
 LeadSchema.index({ ownerId: 1, funnelId: 1 });
+// Quadro do CRM (empresa + funil + etapa); sem ele a consulta caía no índice só de orgId.
+LeadSchema.index({ orgId: 1, funnelId: 1, stageId: 1 });
 LeadSchema.index({ contactId: 1 });
 LeadSchema.index({ contactIds: 1 });
 LeadSchema.index({ companyId: 1 });

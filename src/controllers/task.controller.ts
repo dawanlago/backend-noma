@@ -84,6 +84,8 @@ async function applyBody(req: Request, task: ITask, body: Record<string, unknown
   if (body.assigneeIds !== undefined) task.assigneeIds = normalizeAssignees(body.assigneeIds, task.ownerId);
   else if (task.isModified("ownerId")) task.assigneeIds = task.assigneeIds.filter((id) => String(id) !== String(task.ownerId));
   applyDemandFields(task, body);
+  // "Mostrar no CRM de projetos": desligado, a atividade fica só nas Atividades (fora do quadro do projeto).
+  if (typeof body.hiddenFromProjectBoard === "boolean") task.hiddenFromProjectBoard = body.hiddenFromProjectBoard;
   // Etapa: só entre as etapas do projeto da demanda.
   if (body.phaseId !== undefined && task.projectId) {
     const phaseId = typeof body.phaseId === "string" ? body.phaseId : "";
@@ -253,7 +255,8 @@ export async function updateTask(req: Request, res: Response, next: NextFunction
     await applyBody(req, task, (req.body || {}) as Record<string, unknown>);
     // Demanda de projeto: etapa final conclui, sair dela reabre; registro de atividades.
     const phases = task.projectId ? await projectPhases(task.projectId) : [];
-    applyDemandTransitions(task, phases, { done: wasDone, phaseId: previousPhase }, req.user);
+    // Concluir/reabrir pelas Atividades também move o cartão no quadro do projeto (etapa final).
+    applyDemandTransitions(task, phases, { done: wasDone, phaseId: previousPhase }, req.user, new Date(), { syncPhase: true });
     // Quem passou a própria atividade para outra pessoa continua com acesso.
     if (String(task.ownerId) !== previousOwner && previousOwner === String(req.user!._id)) keepActorAccess(req, task);
     // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.

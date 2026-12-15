@@ -2,6 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { env } from "../config/env";
 import { resolveAccess } from "../lib/access";
+import { userCache } from "../lib/authCache";
 import { runWithOrg } from "../lib/tenant";
 import { MODULES } from "../types";
 import User from "../models/User";
@@ -9,6 +10,16 @@ import type { ModuleKey } from "../types";
 
 interface AuthTokenPayload {
   userId: string;
+}
+
+/** Usuário da sessão: do cache curto da instância ou do banco (documento novo a cada requisição). */
+async function loadUser(userId: string) {
+  const cached = userCache.get<Record<string, unknown>>(userId);
+  if (cached) return User.hydrate(cached);
+  const lean = await User.findById(userId).lean();
+  if (!lean) return null;
+  userCache.set(userId, lean);
+  return User.hydrate(lean);
 }
 
 export async function requireAuth(req: Request, res: Response, next: NextFunction) {
@@ -22,7 +33,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
 
   try {
     const payload = jwt.verify(token, env.jwtSecret) as AuthTokenPayload;
-    const user = await User.findById(payload.userId);
+    const user = await loadUser(payload.userId);
 
     if (!user || !user.isActive) {
       res.status(401).json({ error: "Não autorizado" });

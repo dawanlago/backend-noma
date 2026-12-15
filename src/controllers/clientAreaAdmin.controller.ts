@@ -8,6 +8,7 @@ import Task from "../models/Task";
 import ToolDocument from "../models/ToolDocument";
 import {
   ClientActivity,
+  ClientApproval,
   ClientArea,
   ClientDelivery,
   ClientMeeting,
@@ -23,12 +24,16 @@ import {
   MEETING_TASK_OWNERS,
   RECORDING_STATUSES,
   SCRIPT_STATUSES,
+  SEND_KINDS,
+  STAGE_PRESETS,
   cleanUrl,
   newAreaToken,
+  normalizeStages,
+  videoStageList,
   type RecordingStatus,
   type ScriptStatus,
 } from "../lib/clientArea";
-import { areaProjects, buildSnapshot, logActivity, shortDate } from "../lib/clientAreaData";
+import { areaProjects, areaStages, areaTask, buildSnapshot, logActivity, placeCard, shortDate, taskStage } from "../lib/clientAreaData";
 import { sendWhatsAppText, zapiReady } from "../lib/zapi";
 
 /* Área do cliente — gestão interna (/client-areas, módulo Projetos). */
@@ -161,7 +166,13 @@ export async function getClientArea(req: Request, res: Response, next: NextFunct
     if (area.contactId) or.push({ contactId: area.contactId });
     if (area.companyId) or.push({ companyId: area.companyId });
     if (area.projectIds.length) or.push({ _id: { $in: area.projectIds } });
-    const candidateProjects = or.length ? await Project.find({ $or: or }).select("name clientName status").sort({ updatedAt: -1 }).limit(100).lean() : [];
+    const [suggestedProjects, otherProjects] = await Promise.all([
+      or.length ? Project.find({ $or: or }).select("name clientName status").sort({ updatedAt: -1 }).limit(100).lean() : [],
+      // Qualquer projeto pode alimentar a área (ex.: quadro de outro contato da mesma clínica).
+      Project.find({ isTemplate: { $ne: true }, status: { $ne: "cancelado" } }).select("name clientName status").sort({ updatedAt: -1 }).limit(300).lean(),
+    ]);
+    const suggestedIds = new Set(suggestedProjects.map((project) => String(project._id)));
+    const candidateProjects = [...suggestedProjects, ...otherProjects.filter((project) => !suggestedIds.has(String(project._id)))];
     const used = await areaProjects(area);
     const tasks = used.length
       ? await Task.find({ projectId: { $in: used.map((project) => project._id) }, isTemplate: { $ne: true } }).select("title projectId done scriptId").sort({ createdAt: 1 }).lean()
@@ -203,7 +214,16 @@ export async function getClientArea(req: Request, res: Response, next: NextFunct
           whatsappReady: await zapiReady().catch(() => false),
         },
         options: {
-          projects: candidateProjects.map((project) => ({ id: String(project._id), name: project.name, status: project.status })),
+          projects: candidateProjects.map((project) => ({
+            id: String(project._id),
+            name: project.name,
+            clientName: project.clientName || "",
+            status: project.status,
+            suggested: suggestedIds.has(String(project._id)),
+          })),
+          usedProjects: used.map((project) => ({ id: String(project._id), name: project.name })),
+          phaseNames: [...new Set(used.flatMap((project) => (project.phases || []).map((phase) => phase.name.trim())).filter(Boolean))],
+          stagePresets: STAGE_PRESETS,
           tasks: tasks.map((task) => ({ id: String(task._id), title: task.title, projectName: projectName.get(String(task.projectId)) || "", done: task.done, scriptId: task.scriptId ? String(task.scriptId) : null })),
           scripts: [...scriptOptions.values()],
           notes: notes.map((note) => ({ id: String(note._id), title: note.title, content: (note.content || "").slice(0, 6000), createdAt: note.createdAt })),
@@ -235,6 +255,30 @@ export async function updateClientArea(req: Request, res: Response, next: NextFu
     if (oids(body.projectIds)) area.projectIds = oids(body.projectIds)!;
     if (oids(body.hiddenTaskIds, 2000)) area.hiddenTaskIds = oids(body.hiddenTaskIds, 2000)!;
     if (typeof body.isActive === "boolean") area.isActive = body.isActive;
+    if ("videoStages" in body) {
+      const existing = (await areaStages(area)).map((item) => item.id);
+      const stages = normalizeStages(body.videoStages, existing);
+      if (typeof stages === "string") {
+        res.status(400).json({ error: stages });
+        return;
+      }
+      area.set(
+        "videoStages",
+        stages.map(({ id, ...item }) => ({ ...item, _id: id ? new Types.ObjectId(id) : new Types.ObjectId() })),
+      );
+      // Etapas próprias dos vídeos: some o que foi apagado.
+      const kept = new Set(area.videoStages.map((item) => String(item._id)));
+      area.set(
+        "videoCards",
+        (area.videoCards || []).map((card) => ({
+          taskId: card.taskId,
+          stageId: card.stageId,
+          autoStageId: card.autoStageId,
+          movedAt: card.movedAt,
+          stageIds: card.stageIds.filter((id) => kept.has(String(id))),
+        })),
+      );
+    }
     if (str(body.internalNotes, 20000) !== undefined) area.internalNotes = str(body.internalNotes, 20000)!;
     if (body.plan && typeof body.plan === "object") {
       const plan = body.plan as Record<string, unknown>;
@@ -307,6 +351,7 @@ export async function deleteClientArea(req: Request, res: Response, next: NextFu
       ClientMeeting.deleteMany(filter),
       ClientMessage.deleteMany(filter),
       ClientActivity.deleteMany(filter),
+      ClientApproval.deleteMany(filter),
     ]);
     await ClientArea.deleteOne({ _id: area._id });
     res.json({ data: { ok: true } });
@@ -735,6 +780,160 @@ export async function markAreaMessagesRead(req: Request, res: Response, next: Ne
     const area = await loadArea(req, res);
     if (!area) return;
     await ClientMessage.updateMany({ areaId: area._id, from: "client", readAt: { $exists: false } }, { $set: { readAt: new Date() } });
+    res.json({ data: { ok: true } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/* ------------------------------ Quadro de vídeos ------------------------------ */
+
+async function loadAreaTask(req: Request, res: Response) {
+  const area = await loadArea(req, res);
+  if (!area) return null;
+  const task = await areaTask(area, req.params.taskId);
+  if (!task) {
+    res.status(404).json({ error: "Demanda não encontrada nos projetos desta área." });
+    return null;
+  }
+  return { area, task };
+}
+
+/**
+ * PATCH /client-areas/:id/videos/:taskId { stageId?, stageIds? }
+ * `stageIds` = etapas próprias do vídeo (vazio = as da área); `stageId` = arrastar o cartão para a etapa.
+ */
+export async function updateAreaVideo(req: Request, res: Response, next: NextFunction) {
+  try {
+    const found = await loadAreaTask(req, res);
+    if (!found) return;
+    const { area, task } = found;
+    const stages = await areaStages(area);
+    const valid = new Set(stages.map((item) => item.id));
+    const body = (req.body || {}) as Record<string, unknown>;
+
+    if (Array.isArray(body.stageIds)) {
+      const ids = [...new Set(body.stageIds.filter((id): id is string => typeof id === "string" && valid.has(id)))];
+      if (ids.length && videoStageList(stages, ids).length < 2) {
+        res.status(400).json({ error: "Escolha pelo menos uma etapa além da final." });
+        return;
+      }
+      const card = (area.videoCards || []).find((item) => String(item.taskId) === String(task._id));
+      const entry = { ...(card ? { stageId: card.stageId, autoStageId: card.autoStageId, movedAt: card.movedAt } : {}), taskId: task._id, stageIds: ids.map((id) => new Types.ObjectId(id)) };
+      const updated = await ClientArea.updateOne({ _id: area._id, "videoCards.taskId": task._id }, { $set: { "videoCards.$.stageIds": entry.stageIds } });
+      if (!updated.matchedCount) await ClientArea.updateOne({ _id: area._id }, { $push: { videoCards: entry } });
+      area.set("videoCards", [...(area.videoCards || []).filter((item) => String(item.taskId) !== String(task._id)), entry]);
+    }
+
+    if (typeof body.stageId === "string") {
+      if (!valid.has(body.stageId)) {
+        res.status(400).json({ error: "Etapa não encontrada." });
+        return;
+      }
+      const before = await taskStage(area, task._id);
+      if (before?.stageId !== body.stageId) {
+        const moved = await placeCard(area, task._id, body.stageId, {
+          comment: `Movido para a etapa ${stages.find((item) => item.id === body.stageId)?.name || ""} no quadro da Área do cliente.`,
+          authorName: req.user?.name || "Equipe",
+        });
+        if (moved) await logActivity(area._id, `${task.title} está agora na etapa ${moved.stage.name}.`, "stage_moved");
+      }
+    }
+    res.json({ data: { ok: true } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /client-areas/:id/videos/:taskId/send { kind, title?, text?, scriptId?, url?, downloadUrl?, note? }
+ * "Enviar para aprovação do cliente": roteiro (Roteiros), vídeo/entrega (Entregas), material ou imagem (Entregas).
+ */
+export async function sendAreaVideoForApproval(req: Request, res: Response, next: NextFunction) {
+  try {
+    const found = await loadAreaTask(req, res);
+    if (!found) return;
+    const { area, task } = found;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const kind = oneOf(SEND_KINDS, body.kind);
+    if (!kind) {
+      res.status(400).json({ error: "Escolha o que enviar." });
+      return;
+    }
+
+    if (kind === "roteiro") {
+      const scriptId = oid(body.scriptId);
+      const doc = scriptId ? await ToolDocument.findOne({ _id: scriptId, tool: "script" }).select("title").lean() : null;
+      if (scriptId && !doc) {
+        res.status(400).json({ error: "Roteiro da base não encontrado." });
+        return;
+      }
+      const text = str(body.text, 20000) || "";
+      // Reaproveita o roteiro da demanda que ainda não foi aprovado (nova rodada).
+      let script = await ClientScript.findOne({ areaId: area._id, taskId: task._id, status: { $ne: "aprovado" } }).sort({ updatedAt: -1 });
+      if (!script && !doc && !text) {
+        res.status(400).json({ error: "Escolha um roteiro da base ou escreva o roteiro." });
+        return;
+      }
+      if (!script) {
+        script = new ClientScript({ areaId: area._id, taskId: task._id, code: str(body.code, 40) || "", title: str(body.title, 200) || doc?.title || task.title, sections: [] });
+      } else if (str(body.title, 200)) {
+        script.title = str(body.title, 200)!;
+      }
+      if (doc) script.scriptId = scriptId;
+      if (text) script.set("sections", [{ title: "Roteiro", text }]);
+      if (!script.scriptId && !script.sections.length) {
+        res.status(400).json({ error: "Escolha um roteiro da base ou escreva o roteiro." });
+        return;
+      }
+      script.status = "aguardando";
+      script.approvedAt = undefined;
+      await script.save();
+      await logActivity(area._id, `O roteiro ${script.code || script.title} está pronto e aguarda a sua aprovação.`, "script_sent");
+      res.status(201).json({ data: { id: String(script._id), tab: "roteiros" } });
+      return;
+    }
+
+    const url = cleanUrl(body.url);
+    if (!url) {
+      res.status(400).json({ error: kind === "video" ? "Cole o link do vídeo." : "Envie o arquivo ou cole um link válido." });
+      return;
+    }
+
+    if (kind === "video") {
+      const title = str(body.title, 200) || task.title;
+      const previous = await ClientDelivery.findOne({ areaId: area._id, taskId: task._id }).sort({ version: -1 }).select("version").lean();
+      const version = previous ? previous.version + 1 : 1;
+      const delivery = await ClientDelivery.create({ areaId: area._id, taskId: task._id, title, version, videoUrl: url, downloadUrl: cleanUrl(body.downloadUrl), status: "revisar" });
+      await logActivity(area._id, `A Noma enviou a ${version === 1 ? "primeira versão" : `versão ${version}`} de ${title}.`, "delivery_sent");
+      res.status(201).json({ data: { id: String(delivery._id), tab: "entregas" } });
+      return;
+    }
+
+    const title = str(body.title, 200) || task.title;
+    const approval = await ClientApproval.create({
+      areaId: area._id,
+      taskId: task._id,
+      kind,
+      title,
+      note: str(body.note, 2000) || "",
+      url,
+      status: "aguardando",
+      sentByName: req.user?.name || "",
+    });
+    await logActivity(area._id, `A Noma enviou ${kind === "imagem" ? "a imagem" : "o material"} ${title} para a sua aprovação.`, "approval_sent");
+    res.status(201).json({ data: { id: String(approval._id), tab: "entregas" } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** DELETE /client-areas/:id/approvals/:approvalId — retira o material/imagem da área. */
+export async function deleteAreaApproval(req: Request, res: Response, next: NextFunction) {
+  try {
+    const area = await loadArea(req, res);
+    if (!area) return;
+    if (isValidObjectId(req.params.approvalId)) await ClientApproval.deleteOne({ _id: req.params.approvalId, areaId: area._id });
     res.json({ data: { ok: true } });
   } catch (error) {
     next(error);

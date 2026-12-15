@@ -58,6 +58,8 @@ export const OPTION_LIST_DEFAULTS: Record<string, DefaultOption[]> = {
     { value: "supplier", label: "Fornecedor" },
     { value: "partner", label: "Parceiro" },
   ],
+  // Ferramentas de uso (Base de dados operacional).
+  toolCategory: labels(["Edição", "Captação", "Design", "Gestão", "IA", "Armazenamento", "Outros"]),
   supplierCategory: labels([
     "Editor(a) de vídeo",
     "Filmmaker",

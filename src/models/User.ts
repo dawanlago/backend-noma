@@ -1,6 +1,7 @@
 import bcrypt from "bcryptjs";
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
 import type { AccessLevel, UserRole } from "../types";
+import { AUTH_CACHE_WRITE_HOOKS, invalidateAuthCache } from "../lib/authCache";
 
 /** Acesso do usuário a uma empresa: papel e, por módulo, até onde ele enxerga. */
 export interface IMembership {
@@ -137,6 +138,9 @@ UserSchema.set("toJSON", {
     return ret;
   },
 });
+
+// Escritas limpam o cache de autenticação (usuário/empresas/funções) desta instância.
+UserSchema.post(AUTH_CACHE_WRITE_HOOKS as unknown as "save", () => invalidateAuthCache());
 
 const User: Model<IUser> = models.User || model<IUser>("User", UserSchema);
 

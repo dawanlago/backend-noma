@@ -18,6 +18,8 @@ export { default as FinanceEntry } from "./FinanceEntry";
 export { default as RecurringExpense } from "./RecurringExpense";
 export { default as MonthlyGoal } from "./MonthlyGoal";
 export { default as ToolDocument } from "./ToolDocument";
+export { default as WorkTool } from "./WorkTool";
+export { default as Reference } from "./Reference";
 export { default as AppSettings } from "./AppSettings";
 export { default as OptionItem } from "./OptionItem";
 export { default as CustomField } from "./CustomField";

@@ -45,7 +45,7 @@ export function canSeeNote(note: NoteLike, userId: Id, memberSpaceIds: Id[], all
 /**
  * Quem escreveu, quem recebeu compartilhamento individual com permissão de edição e, numa página
  * compartilhada com o espaço, quem "Pode editar" nele (`editableSpaceIds`; admins: `allSpaces`).
- * Espaço, compartilhamento e exclusão continuam só de quem escreveu (ver note.controller).
+ * Espaço e compartilhamento continuam só de quem escreveu; exclusão: ver `canDeleteNote`.
  */
 export function canEditNote(note: NoteLike, userId: Id, editableSpaceIds: Id[] = [], allSpaces = false) {
   const me = String(userId);
@@ -110,6 +110,22 @@ export async function acceptSpaceInvites(user: { _id: Id; email?: string }) {
 /** Admin da empresa ou quem criou o espaço gerencia nome e membros. */
 export function canManageSpace(space: { createdBy?: unknown }, userId: Id, isAdmin: boolean) {
   return isAdmin || (Boolean(space.createdBy) && String(space.createdBy) === String(userId));
+}
+
+/**
+ * Excluir uma página: quem escreveu, sempre; numa página publicada num espaço (`shared`), também quem
+ * administra o espaço (admin da empresa ou quem criou o espaço, ver `canManageSpace`).
+ * `space` é o espaço da página (null quando ela não está publicada em nenhum).
+ */
+export function canDeleteNote(
+  note: Pick<NoteLike, "ownerId" | "shared" | "spaceId">,
+  userId: Id,
+  space: { createdBy?: unknown } | null | undefined,
+  isAdmin: boolean,
+) {
+  if (String(note.ownerId) === String(userId)) return true;
+  if (!note.shared || !note.spaceId || !space) return false;
+  return canManageSpace(space, userId, isAdmin);
 }
 
 /** Início do dia de hoje no horário de Brasília (sem horário de verão desde 2019: UTC-3). */

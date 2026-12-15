@@ -127,3 +127,19 @@ export function doneAfterPhaseChange(phases: Phase[], previousPhaseId: unknown, 
   if (!nextFinal && done && isFinalPhase(phases, previousPhaseId)) return false;
   return undefined;
 }
+
+/**
+ * Efeito inverso: concluir/reabrir a demanda fora do quadro do projeto (ex.: Atividades) leva o cartão
+ * para a etapa certa. Concluir fora de uma etapa final vai para a primeira etapa final; reabrir numa
+ * etapa final volta para a etapa anterior a ela que não seja final. `undefined` = não move
+ * (projeto sem etapa final, ou a demanda já está numa etapa coerente).
+ */
+export function phaseAfterDoneChange(phases: Phase[], phaseId: unknown, done: boolean): Phase | undefined {
+  if (!phases.length) return undefined;
+  const inFinal = isFinalPhase(phases, phaseId);
+  if (done) return inFinal ? undefined : phases.find((phase) => isFinalPhaseName(phase.name));
+  if (!inFinal) return undefined;
+  const index = phases.findIndex((phase) => String(phase._id) === String(phaseId));
+  for (let i = index - 1; i >= 0; i -= 1) if (!isFinalPhaseName(phases[i].name)) return phases[i];
+  return [...phases].reverse().find((phase) => !isFinalPhaseName(phase.name));
+}

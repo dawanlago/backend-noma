@@ -10,6 +10,7 @@ import {
   monthBounds,
   openDueWithin,
   parseDashRange,
+  projectOverviewCounts,
   splitWithOthers,
   trend,
 } from "./myDashboard";
@@ -131,5 +132,35 @@ describe("canViewOthers", () => {
     expect(canViewOthers(req("admin", "none"))).toBe(true);
     expect(canViewOthers(req("manager", "all"))).toBe(true);
     expect(canViewOthers(req("seller", "own"))).toBe(false);
+  });
+});
+
+describe("visão geral dos projetos no painel", () => {
+  const opts = {
+    today: "2026-12-14",
+    weekEnd: "2026-12-20",
+    from: new Date("2026-12-14T03:00:00Z"),
+    to: new Date("2026-12-21T03:00:00Z"),
+    changeLabelIds: new Set(["chg"]),
+  };
+  it("separa as demandas como as colunas da visão geral", () => {
+    const counts = projectOverviewCounts(
+      [
+        { done: false, dueDate: "2026-12-10" },
+        { done: false, dueDate: "2026-12-14" },
+        { done: false, dueDate: "2026-12-20" },
+        { done: false, dueDate: "2026-12-28" },
+        { done: false },
+        { done: false, dueDate: "2026-12-01", labelIds: ["chg"] },
+        { done: false, changeRequestOpen: true },
+        { done: true, doneAt: new Date("2026-12-15T12:00:00Z") },
+        { done: true, doneAt: new Date("2026-12-10T12:00:00Z") },
+      ],
+      opts,
+    );
+    expect(counts).toEqual({ late: 1, thisWeek: 2, inProgress: 2, inChange: 2, delivered: 1 });
+  });
+  it("lista vazia zera tudo", () => {
+    expect(projectOverviewCounts([], opts)).toEqual({ late: 0, thisWeek: 0, inProgress: 0, inChange: 0, delivered: 0 });
   });
 });

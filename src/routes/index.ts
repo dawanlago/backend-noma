@@ -212,6 +212,7 @@ import * as myDashboardRoutes from "./myDashboard";
 import * as planningRoutes from "./planning";
 import * as alertRoutes from "./alerts";
 import * as clientAreaRoutes from "./clientArea";
+import * as baseLibraryRoutes from "./baseLibrary";
 
 const router = Router();
 
@@ -272,6 +273,7 @@ router.use(myDashboardRoutes.privateRouter);
 router.use(planningRoutes.privateRouter);
 router.use(alertRoutes.privateRouter);
 router.use(clientAreaRoutes.privateRouter);
+router.use(baseLibraryRoutes.privateRouter);
 
 // Assistente (Claude): consulta CRM, agenda, propostas, contatos e financeiro conforme o acesso de cada um.
 router.post("/assistant/chat", chatWithAssistant);

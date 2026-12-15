@@ -4,6 +4,7 @@ import {
   acknowledgePublicMeeting,
   addPublicDeliveryComment,
   addPublicMaterialFile,
+  approvePublicApproval,
   approvePublicDelivery,
   approvePublicScript,
   confirmPublicRecording,
@@ -12,6 +13,7 @@ import {
   getPublicAreaScript,
   postPublicMessage,
   publicArea,
+  requestPublicApprovalChanges,
   requestPublicDeliveryChanges,
   requestPublicScriptChange,
   reschedulePublicRecording,
@@ -24,6 +26,7 @@ import {
   createAreaRecording,
   createAreaScript,
   createClientArea,
+  deleteAreaApproval,
   deleteAreaDelivery,
   deleteAreaMeeting,
   deleteAreaRecording,
@@ -35,10 +38,12 @@ import {
   receiveAreaMaterial,
   regenerateClientAreaToken,
   replyAreaMessage,
+  sendAreaVideoForApproval,
   updateAreaDelivery,
   updateAreaMeeting,
   updateAreaRecording,
   updateAreaScript,
+  updateAreaVideo,
   updateClientArea,
 } from "../controllers/clientAreaAdmin.controller";
 
@@ -57,6 +62,8 @@ publicRouter.post(`${base}/deliveries/:id/comments`, publicArea, addPublicDelive
 publicRouter.delete(`${base}/deliveries/:id/comments/:commentId`, publicArea, deletePublicDeliveryComment);
 publicRouter.post(`${base}/deliveries/:id/request-changes`, publicArea, requestPublicDeliveryChanges);
 publicRouter.post(`${base}/deliveries/:id/approve`, publicArea, approvePublicDelivery);
+publicRouter.post(`${base}/approvals/:id/approve`, publicArea, approvePublicApproval);
+publicRouter.post(`${base}/approvals/:id/changes`, publicArea, requestPublicApprovalChanges);
 publicRouter.post(`${base}/uploads/sign`, publicArea, signPublicAreaUpload);
 publicRouter.post(`${base}/materials/:id/files`, publicArea, addPublicMaterialFile);
 publicRouter.post(`${base}/messages`, publicArea, postPublicMessage);
@@ -82,6 +89,9 @@ privateRouter.delete("/client-areas/:id/deliveries/:deliveryId", access, deleteA
 privateRouter.post("/client-areas/:id/meetings", access, createAreaMeeting);
 privateRouter.patch("/client-areas/:id/meetings/:meetingId", access, updateAreaMeeting);
 privateRouter.delete("/client-areas/:id/meetings/:meetingId", access, deleteAreaMeeting);
+privateRouter.patch("/client-areas/:id/videos/:taskId", access, updateAreaVideo);
+privateRouter.post("/client-areas/:id/videos/:taskId/send", access, sendAreaVideoForApproval);
+privateRouter.delete("/client-areas/:id/approvals/:approvalId", access, deleteAreaApproval);
 privateRouter.post("/client-areas/:id/materials/:materialId/receive", access, receiveAreaMaterial);
 privateRouter.post("/client-areas/:id/messages", access, replyAreaMessage);
 privateRouter.post("/client-areas/:id/messages/read", access, markAreaMessagesRead);

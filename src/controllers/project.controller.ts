@@ -186,7 +186,8 @@ export async function applyBody(req: Request, project: IProject, input: Record<s
 /** Contagem de tarefas por projeto e etapa, num único aggregate. */
 async function taskCounts(projectIds: Types.ObjectId[]) {
   const rows = await Task.aggregate<{ _id: { projectId: Types.ObjectId; phaseId?: Types.ObjectId }; total: number; done: number; progress: number }>([
-    { $match: { projectId: { $in: projectIds } } },
+    // Atividades marcadas para não aparecer no CRM de projetos não contam no progresso.
+    { $match: { projectId: { $in: projectIds }, hiddenFromProjectBoard: { $ne: true } } },
     {
       $group: {
         _id: { projectId: "$projectId", phaseId: "$phaseId" },
@@ -304,7 +305,8 @@ async function withTaskNames<T extends { ownerId?: unknown; assigneeIds?: unknow
 
 /** Projeto completo: progresso, demandas e títulos dos documentos ligados. */
 export async function detail(project: IProject, req?: Request) {
-  const tasks = await Task.find({ projectId: project._id }).sort({ done: 1, dueDate: 1, createdAt: 1 }).lean();
+  // Sem as atividades marcadas "não mostrar no CRM de projetos" (colunas e progresso).
+  const tasks = await Task.find({ projectId: project._id, hiddenFromProjectBoard: { $ne: true } }).sort({ done: 1, dueDate: 1, createdAt: 1 }).lean();
   const counts = new Map([[String(project._id), countTasks(tasks)]]);
   const [decorated] = await decorate([project.toObject() as unknown as LeanProject], counts);
   const scriptIds = [...new Set([project.scriptId, ...tasks.map((task) => task.scriptId)].filter(Boolean).map(String))];
@@ -679,7 +681,8 @@ export async function updateProjectTask(req: Request, res: Response, next: NextF
     await applyTaskBody(req, task, project, (req.body || {}) as Record<string, unknown>);
     // Etapa final conclui (e grava a data), sair dela reabre; registro de atividades da demanda.
     const phases = project.phases.map((phase) => ({ _id: phase._id, name: phase.name }));
-    applyDemandTransitions(task, phases, { done: wasDone, phaseId: previousPhase }, req.user);
+    // Concluir/reabrir pela caixinha leva o cartão para a etapa final (e volta), como nas Atividades.
+    applyDemandTransitions(task, phases, { done: wasDone, phaseId: previousPhase }, req.user, new Date(), { syncPhase: true });
     const reassigned = String(task.ownerId) !== previousOwner;
     // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.
     if (reassigned && task.googleEventId) {

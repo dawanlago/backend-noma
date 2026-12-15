@@ -14,6 +14,7 @@ import Project from "../models/Project";
 import Task from "../models/Task";
 import User from "../models/User";
 import {
+  canDeleteNote,
   canEditNote,
   canWriteInSpace,
   editableSpaceIds,
@@ -488,10 +489,23 @@ export async function searchNoteLeads(req: Request, res: Response, next: NextFun
   }
 }
 
+/**
+ * DELETE /notes/:id — quem escreveu exclui a sua; numa página publicada num espaço, quem administra
+ * o espaço (admin da empresa ou quem criou o espaço) também exclui a de outra pessoa.
+ */
 export async function deleteNote(req: Request, res: Response, next: NextFunction) {
   try {
-    const doc = await Note.findOneAndDelete({ _id: req.params.id, ownerId: req.user!._id });
+    if (!isValidObjectId(req.params.id)) return notFound(res);
+    const doc = await Note.findOne({ _id: req.params.id, ...(await visibleTo(req)) })
+      .select("ownerId shared spaceId")
+      .lean();
     if (!doc) return notFound(res);
+    const space = doc.shared && doc.spaceId ? await NoteSpace.findById(doc.spaceId).select("createdBy").lean() : null;
+    if (!canDeleteNote(doc, req.user!._id, space, isOrgAdmin(req))) {
+      res.status(403).json({ error: "Só quem escreveu a página ou quem administra o espaço pode excluí-la." });
+      return;
+    }
+    await Note.deleteOne({ _id: doc._id });
     res.status(204).send();
   } catch (error) {
     next(error);

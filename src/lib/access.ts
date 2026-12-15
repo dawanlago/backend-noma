@@ -3,6 +3,7 @@ import Organization, { type IOrganization } from "../models/Organization";
 import Role from "../models/Role";
 import { maskLevelsByOrg, orgEnabledModules, sanitizeOrgKind, type OrgKind } from "./orgModules";
 import { acrossOrgs } from "./tenant";
+import { orgCache } from "./authCache";
 import type { IMembership, IUser } from "../models/User";
 import { ACCESS_LEVELS, DEFAULT_PERMISSIONS, MODULES, type AccessLevel, type ModuleKey, type UserRole } from "../types";
 
@@ -73,7 +74,12 @@ export function accessOverrides(levels: AccessLevels, defaults: AccessLevels): P
 export async function customRolesOf(memberships: Pick<IMembership, "roleId">[]): Promise<Map<string, CustomRoleInfo>> {
   const ids = [...new Set(memberships.map((item) => (item.roleId ? String(item.roleId) : "")).filter(Boolean))];
   if (!ids.length) return new Map();
-  const roles = await acrossOrgs(() => Role.find({ _id: { $in: ids } }).lean().exec());
+  const key = `roles:${ids.sort().join(",")}`;
+  let roles = orgCache.get<CustomRoleInfo[]>(key);
+  if (!roles) {
+    roles = (await acrossOrgs(() => Role.find({ _id: { $in: ids } }).lean().exec())) as unknown as CustomRoleInfo[];
+    orgCache.set(key, roles);
+  }
   return new Map(roles.map((role) => [String(role._id), { _id: role._id, name: role.name, base: role.base, access: role.access }]));
 }
 
@@ -101,12 +107,22 @@ export interface ResolvedAccess {
   orgs: { _id: string; name: string; logo: string; color: string; role: UserRole; roleName: string; kind: OrgKind; modules: ModuleKey[] }[];
 }
 
+/** Empresas ativas, em ordem (cache curto da instância; documentos novos a cada chamada). */
+async function activeOrganizations(): Promise<IOrganization[]> {
+  let lean = orgCache.get<Record<string, unknown>[]>("orgs:active");
+  if (!lean) {
+    lean = (await Organization.find({ isActive: true }).sort({ order: 1, createdAt: 1 }).lean()) as unknown as Record<string, unknown>[];
+    orgCache.set("orgs:active", lean);
+  }
+  return lean.map((item) => Organization.hydrate(item));
+}
+
 /**
  * Empresa ativa e acesso do usuário nela. Usa a empresa pedida (header X-Org-Id) se ele
  * tiver acesso; senão, a primeira disponível. null = usuário sem nenhuma empresa.
  */
 export async function resolveAccess(user: IUser, requestedOrgId?: unknown): Promise<ResolvedAccess | null> {
-  const all = await Organization.find({ isActive: true }).sort({ order: 1, createdAt: 1 });
+  const all = await activeOrganizations();
   const memberships = user.memberships || [];
   const membershipOf = (org: IOrganization): Pick<IMembership, "role" | "roleId" | "access"> | undefined =>
     user.isSuperAdmin ? { role: "admin", roleId: null, access: {} } : memberships.find((item) => String(item.orgId) === String(org._id));

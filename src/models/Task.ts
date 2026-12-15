@@ -64,6 +64,8 @@ export interface ITask extends Document {
   /** Demanda de um projeto (e a etapa dele). */
   projectId?: Types.ObjectId;
   phaseId?: Types.ObjectId;
+  /** Ordem manual da demanda na coluna (etapa) da página do projeto. */
+  boardPosition?: number;
   notes: string;
   /** Duração em minutos (compromissos com hora). */
   duration: number;
@@ -104,6 +106,8 @@ export interface ITask extends Document {
   scriptUrl: string;
   briefingUrl: string;
   finalUrl: string;
+  /** Atividade ligada a um projeto que NÃO aparece no quadro do projeto (colunas, progresso e visão geral). */
+  hiddenFromProjectBoard: boolean;
   /** Pedido de alteração aberto (sai quando a demanda é concluída). */
   changeRequestOpen: boolean;
   changeRequestAt?: Date;
@@ -145,6 +149,7 @@ const TaskSchema = new Schema<ITask>(
     leadId: { type: Schema.Types.ObjectId, ref: "Lead" },
     projectId: { type: Schema.Types.ObjectId, ref: "Project" },
     phaseId: { type: Schema.Types.ObjectId },
+    boardPosition: { type: Number },
     notes: { type: String, default: "" },
     duration: { type: Number, default: 60, min: 5, max: 1440 },
     googleEventId: { type: String, default: "" },
@@ -176,6 +181,7 @@ const TaskSchema = new Schema<ITask>(
     scriptUrl: { type: String, trim: true, default: "" },
     briefingUrl: { type: String, trim: true, default: "" },
     finalUrl: { type: String, trim: true, default: "" },
+    hiddenFromProjectBoard: { type: Boolean, default: false },
     changeRequestOpen: { type: Boolean, default: false },
     changeRequestAt: { type: Date },
     history: {

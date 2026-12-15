@@ -1,6 +1,7 @@
 import { Types } from "mongoose";
 import { describe, expect, it } from "vitest";
 import {
+  canDeleteNote,
   canEditNote,
   canManageSpace,
   canSeeNote,
@@ -155,5 +156,25 @@ describe("convite por e-mail", () => {
     expect(isValidInviteEmail("ana.noma.com")).toBe(false);
     expect(isValidInviteEmail("ana @noma.com")).toBe(false);
     expect(isValidInviteEmail(undefined)).toBe(false);
+  });
+});
+
+describe("excluir página", () => {
+  const published = { ownerId: author, shared: true, spaceId: space };
+  it("quem escreveu exclui a sua, publicada ou não", () => {
+    expect(canDeleteNote(published, author, { createdBy: member }, false)).toBe(true);
+    expect(canDeleteNote({ ownerId: author }, author, null, false)).toBe(true);
+  });
+  it("admin da empresa e quem criou o espaço excluem a de outra pessoa publicada no espaço", () => {
+    expect(canDeleteNote(published, outsider, { createdBy: member }, true)).toBe(true);
+    expect(canDeleteNote(published, member, { createdBy: member }, false)).toBe(true);
+  });
+  it("membro comum não exclui a de outra pessoa", () => {
+    expect(canDeleteNote(published, outsider, { createdBy: member }, false)).toBe(false);
+    expect(canDeleteNote(published, outsider, {}, false)).toBe(false);
+  });
+  it("página não publicada no espaço continua só de quem escreveu", () => {
+    expect(canDeleteNote({ ownerId: author, shared: false, spaceId: space }, member, { createdBy: member }, true)).toBe(false);
+    expect(canDeleteNote({ ownerId: author, shared: true }, member, null, true)).toBe(false);
   });
 });

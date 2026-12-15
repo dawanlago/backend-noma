@@ -1,6 +1,7 @@
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
 import { tenantPlugin } from "../lib/tenant";
 import type { AccessLevel, UserRole } from "../types";
+import { AUTH_CACHE_WRITE_HOOKS, invalidateAuthCache } from "../lib/authCache";
 
 /**
  * Função personalizada da empresa (ex.: Comercial, Financeiro). As três funções do sistema
@@ -31,6 +32,9 @@ const RoleSchema = new Schema<IRole>(
 
 RoleSchema.plugin(tenantPlugin);
 RoleSchema.index({ orgId: 1, name: 1 }, { unique: true, collation: { locale: "pt", strength: 2 } });
+
+// Escritas limpam o cache de autenticação (usuário/empresas/funções) desta instância.
+RoleSchema.post(AUTH_CACHE_WRITE_HOOKS as unknown as "save", () => invalidateAuthCache());
 
 const Role: Model<IRole> = models.Role || model<IRole>("Role", RoleSchema);
 

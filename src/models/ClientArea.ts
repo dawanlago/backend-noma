@@ -1,7 +1,12 @@
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
 import { tenantPlugin } from "../lib/tenant";
 import {
+  APPROVAL_KINDS,
   CHANGE_PARTS,
+  STAGE_KINDS,
+  type ApprovalKind,
+  type ApprovalState,
+  type StageKind,
   DECISION_STATUSES,
   DELIVERY_STATUSES,
   MEETING_TASK_KINDS,
@@ -36,6 +41,29 @@ export interface IClientMaterial {
   receivedAt?: Date;
 }
 
+export interface IClientVideoStage {
+  _id: Types.ObjectId;
+  name: string;
+  /** Etapa em que a vez é do cliente. */
+  clientTurn: boolean;
+  /** Etapa dos projetos ligada a esta (pelo nome); mover o cartão move a demanda. */
+  phaseName: string;
+  /** Sinal automático antigo (roteiro, gravação, edição, revisão, entregue). */
+  kind: StageKind | "";
+  /** Etapa extra: só nos vídeos que a escolherem. */
+  optional: boolean;
+}
+
+/** Cartão do quadro da área: etapas próprias do vídeo e a colocação manual. */
+export interface IClientVideoCard {
+  taskId: Types.ObjectId;
+  /** Etapas deste vídeo (vazio = as que valem para todos). */
+  stageIds: Types.ObjectId[];
+  stageId?: Types.ObjectId;
+  autoStageId?: Types.ObjectId;
+  movedAt?: Date;
+}
+
 export interface IClientArea extends Document {
   _id: Types.ObjectId;
   ownerId: Types.ObjectId;
@@ -54,6 +82,9 @@ export interface IClientArea extends Document {
   plan: { name: string; videosPerMonth: number; validity: string; deliveryDeadline: string; extraInfo: string };
   teamContacts: { _id: Types.ObjectId; role: string; name: string; phone: string; email: string }[];
   materials: Types.DocumentArray<IClientMaterial & Types.Subdocument>;
+  /** Etapas dos vídeos/entregas (vazio = padrão, criado na primeira leitura). */
+  videoStages: Types.DocumentArray<IClientVideoStage & Types.Subdocument>;
+  videoCards: IClientVideoCard[];
   /** Observações internas: nunca vão para o link do cliente. */
   internalNotes: string;
   lastVisitAt?: Date;
@@ -110,6 +141,33 @@ const ClientAreaSchema = new Schema<IClientArea>(
           sentAt: { type: Date },
           receivedAt: { type: Date },
         }),
+      ],
+      default: [],
+    },
+    videoStages: {
+      type: [
+        new Schema<IClientVideoStage>({
+          name: { type: String, required: true, trim: true, maxlength: 60 },
+          clientTurn: { type: Boolean, default: false },
+          phaseName: { type: String, trim: true, default: "", maxlength: 120 },
+          kind: { type: String, enum: [...STAGE_KINDS, ""], default: "" },
+          optional: { type: Boolean, default: false },
+        }),
+      ],
+      default: [],
+    },
+    videoCards: {
+      type: [
+        new Schema<IClientVideoCard>(
+          {
+            taskId: { type: Schema.Types.ObjectId, ref: "Task", required: true },
+            stageIds: { type: [Schema.Types.ObjectId], default: [] },
+            stageId: { type: Schema.Types.ObjectId },
+            autoStageId: { type: Schema.Types.ObjectId },
+            movedAt: { type: Date },
+          },
+          { _id: false },
+        ),
       ],
       default: [],
     },
@@ -397,3 +455,43 @@ ClientActivitySchema.plugin(tenantPlugin);
 
 export const ClientActivity: Model<IClientActivity> =
   models.ClientActivity || model<IClientActivity>("ClientActivity", ClientActivitySchema);
+
+/* ------------------------------ Materiais e imagens para aprovar ------------------------------ */
+
+/** Material/arquivo ou imagem enviado pela equipe para o cliente aprovar (a partir do cartão do vídeo). */
+export interface IClientApproval extends Document {
+  _id: Types.ObjectId;
+  areaId: Types.ObjectId;
+  taskId?: Types.ObjectId;
+  kind: ApprovalKind;
+  title: string;
+  note: string;
+  url: string;
+  status: ApprovalState;
+  clientComment: string;
+  sentByName: string;
+  decidedAt?: Date;
+  orgId?: Types.ObjectId;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const ClientApprovalSchema = new Schema<IClientApproval>(
+  {
+    areaId: { type: Schema.Types.ObjectId, ref: "ClientArea", required: true, index: true },
+    taskId: { type: Schema.Types.ObjectId, ref: "Task" },
+    kind: { type: String, enum: APPROVAL_KINDS, required: true },
+    title: { type: String, required: true, trim: true, maxlength: 200 },
+    note: { type: String, trim: true, default: "", maxlength: 2000 },
+    url: { type: String, trim: true, required: true, maxlength: 2048 },
+    status: { type: String, enum: ["aguardando", "aprovado", "ajustes"], default: "aguardando" },
+    clientComment: { type: String, trim: true, default: "", maxlength: 4000 },
+    sentByName: { type: String, trim: true, default: "", maxlength: 120 },
+    decidedAt: { type: Date },
+  },
+  { timestamps: true },
+);
+ClientApprovalSchema.plugin(tenantPlugin);
+
+export const ClientApproval: Model<IClientApproval> =
+  models.ClientApproval || model<IClientApproval>("ClientApproval", ClientApprovalSchema);

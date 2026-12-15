@@ -12,14 +12,19 @@ import {
   monthBounds,
   openDueWithin,
   parseDashRange,
+  projectOverviewCounts,
   splitWithOthers,
   trend,
 } from "../lib/myDashboard";
+import { weekWindow } from "../lib/projectBoard";
+import { seesAllProjects } from "../lib/projectAccess";
 import { memberFilter } from "../lib/taskAccess";
+import { labelKey } from "../lib/taskLabels";
 import { addDays, dayKey, dayStart, entryDuration, overlapSec, rangeBounds, MAX_ENTRY_SEC } from "../lib/timeTracking";
 import Lead from "../models/Lead";
 import Project from "../models/Project";
 import Task from "../models/Task";
+import TaskLabel from "../models/TaskLabel";
 import TimeEntry from "../models/TimeEntry";
 import User, { type IUser } from "../models/User";
 
@@ -86,6 +91,48 @@ const touching = (from: Date, to: Date) => ({
 const ACTIVE_PROJECT = ["planejamento", "em_andamento", "pausado"];
 
 /**
+ * "Visão geral dos projetos" do painel: demandas de projeto por situação, com as mesmas regras da
+ * página /projetos/visao-geral. A visão da empresa toda (`team`) só sai para quem vê todos os projetos
+ * (admins e nível "Todos" em projetos) olhando o próprio painel; os demais veem só as demandas da
+ * pessoa do painel (responsável ou membro). Entregues: concluídas dentro do período do painel.
+ */
+async function projectsOverview(req: Request, target: IUser, self: boolean, period: { from: Date; to: Date }) {
+  const orgWide = self && seesAllProjects(req);
+  const projectIds = await Project.find({ status: { $ne: "cancelado" } }).distinct("_id");
+  const [tasks, labels] = await Promise.all([
+    Task.find({
+      projectId: { $in: projectIds },
+      isTemplate: { $ne: true },
+      hiddenFromProjectBoard: { $ne: true },
+      $and: [{ $or: [{ done: { $ne: true } }, { doneAt: { $gte: period.from } }] }, ...(orgWide ? [] : [memberFilter(target._id)])],
+    })
+      .select("done doneAt dueDate labelIds changeRequestOpen ownerId assigneeIds")
+      .limit(5000)
+      .lean(),
+    TaskLabel.find().select("name").lean(),
+  ]);
+  const { today, weekEnd } = weekWindow();
+  const opts = {
+    today,
+    weekEnd,
+    from: period.from,
+    to: period.to,
+    changeLabelIds: new Set(labels.filter((label) => labelKey(label.name) === labelKey("Alteração")).map((label) => String(label._id))),
+  };
+  const me = String(target._id);
+  const mine = orgWide
+    ? tasks.filter((task) => String(task.ownerId) === me || (task.assigneeIds || []).some((id) => String(id) === me))
+    : tasks;
+  return {
+    /** Pode abrir a página da visão geral (ela é restrita a quem vê todos os projetos). */
+    canOpenOverview: seesAllProjects(req),
+    mine: projectOverviewCounts(mine, opts),
+    team: orgWide ? projectOverviewCounts(tasks, opts) : null,
+    weekEnd,
+  };
+}
+
+/**
  * GET /me/dashboard?userId=&range=week|month
  * Painel individual: perfil, indicadores do período (com o período anterior equivalente),
  * produtividade da semana, registros de tempo recentes, divisão do tempo, projetos e CRM.
@@ -112,7 +159,7 @@ export async function getMyDashboard(req: Request, res: Response, next: NextFunc
 
     const memberTaskIds = await Task.distinct("projectId", { ...memberFilter(userId), projectId: { $exists: true, $ne: null } });
 
-    const [roleName, entries, recent, tasks, projects, leads, members] = await Promise.all([
+    const [roleName, entries, recent, tasks, projects, leads, members, overview] = await Promise.all([
       roleNameIn(target, orgId),
       TimeEntry.find({ userId, ...touching(earliest, latest) }).lean(),
       TimeEntry.find({ userId }).sort({ startedAt: -1 }).limit(8).lean(),
@@ -134,6 +181,7 @@ export async function getMyDashboard(req: Request, res: Response, next: NextFunc
       canViewOthers(req)
         ? User.find({ isActive: true, ...inOrg(orgId) }).select("name avatarUrl").sort({ name: 1 }).lean()
         : Promise.resolve(null),
+      projectsOverview(req, target, self, period),
     ]);
 
     // Tempo
@@ -287,6 +335,7 @@ export async function getMyDashboard(req: Request, res: Response, next: NextFunc
           activeCount: activeProjects.length,
           doneCount: doneProjects.length,
         },
+        projectsOverview: overview,
         crm,
       },
     });

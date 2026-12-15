@@ -1,4 +1,5 @@
 import { Schema, models, model, type Document, type Model, type Types } from "mongoose";
+import { AUTH_CACHE_WRITE_HOOKS, invalidateAuthCache } from "../lib/authCache";
 
 /** Empresa do grupo (Noma, Brava...). Cada uma tem seus próprios dados, funis e financeiro. */
 export interface IOrganization extends Document {
@@ -34,6 +35,9 @@ const OrganizationSchema = new Schema<IOrganization>(
 
 // Garante uma só "primeira empresa" mesmo com dois servidores subindo ao mesmo tempo.
 OrganizationSchema.index({ isPrimary: 1 }, { unique: true, partialFilterExpression: { isPrimary: true } });
+
+// Escritas limpam o cache de autenticação (usuário/empresas/funções) desta instância.
+OrganizationSchema.post(AUTH_CACHE_WRITE_HOOKS as unknown as "save", () => invalidateAuthCache());
 
 const Organization: Model<IOrganization> = models.Organization || model<IOrganization>("Organization", OrganizationSchema);
 

@@ -3,6 +3,7 @@ import { isValidObjectId } from "mongoose";
 import AppSettings from "../models/AppSettings";
 import ToolDocument from "../models/ToolDocument";
 import {
+  ClientApproval,
   ClientArea,
   ClientDelivery,
   ClientMeeting,
@@ -13,7 +14,9 @@ import {
 } from "../models/ClientArea";
 import {
   CHANGE_PART_LABELS,
+  APPROVAL_KIND_LABELS,
   canApproveScript,
+  canDecideApproval,
   canRequestDeliveryChanges,
   canRequestScriptChange,
   cleanUrl,
@@ -27,7 +30,7 @@ import {
   validRescheduleRequest,
   validTimecodeComment,
 } from "../lib/clientArea";
-import { buildSnapshot, logActivity, moveTaskToStep, notifyTeam, recordingScripts, scriptRef, shortDate } from "../lib/clientAreaData";
+import { buildSnapshot, cardStageNow, decideCard, logActivity, notifyTeam, recordingScripts, scriptRef, shortDate } from "../lib/clientAreaData";
 import { cloudinaryConfig, signParams } from "../lib/cloudinary";
 import { clientIp, createRateLimiter, publicScriptData } from "../lib/scriptShare";
 import { runWithOrg } from "../lib/tenant";
@@ -134,13 +137,15 @@ export async function approvePublicScript(req: Request, res: Response, next: Nex
       res.status(409).json({ error: script.status === "aprovado" ? "Este roteiro já foi aprovado." : "Este roteiro ainda não está pronto para aprovação." });
       return;
     }
+    const from = await cardStageNow(current, script.taskId);
     script.status = "aprovado";
     script.approvedAt = new Date();
     await script.save();
     const label = script.code || script.title;
-    await moveTaskToStep(current, script.taskId, 1, `Roteiro ${label} aprovado pelo cliente na Área do cliente. Vídeo segue para Gravação.`);
+    const moved = await decideCard(current, script.taskId, from, "approve", `Roteiro ${label} aprovado pelo cliente na Área do cliente.`);
+    if (moved) await logActivity(current._id, `O vídeo seguiu para a etapa ${moved.stage.name}.`, "stage_moved");
     await logActivity(current._id, `Você aprovou o roteiro ${label}.`, "script_approved");
-    await notifyTeam(current, `${current.name} aprovou o roteiro ${label}`, "O vídeo segue para a etapa de Gravação.");
+    await notifyTeam(current, `${current.name} aprovou o roteiro ${label}`, moved ? `O vídeo segue para a etapa ${moved.stage.name}.` : "");
     res.json({ data: { ok: true } });
   } catch (error) {
     next(error);
@@ -163,12 +168,13 @@ export async function requestPublicScriptChange(req: Request, res: Response, nex
       res.status(409).json({ error: "Não é possível pedir alteração neste roteiro agora." });
       return;
     }
+    const from = await cardStageNow(current, script.taskId);
     script.status = "alteracao";
     script.requests.push({ ...request, from: "client", authorName: current.name, at: new Date() } as never);
     await script.save();
     const label = script.code || script.title;
     const part = CHANGE_PART_LABELS[request.part];
-    await moveTaskToStep(current, script.taskId, 0, `Alteração pedida pelo cliente no roteiro ${label} (${part}): ${request.text}`);
+    await decideCard(current, script.taskId, from, "changes", `Alteração pedida pelo cliente no roteiro ${label} (${part}): ${request.text}`);
     await logActivity(current._id, `Você pediu alteração no roteiro ${label} (${part}).`, "script_change");
     await notifyTeam(current, `${current.name} pediu alteração no roteiro ${label}`, `${part}: ${request.text}`);
     res.json({ data: { ok: true } });
@@ -356,6 +362,7 @@ export async function requestPublicDeliveryChanges(req: Request, res: Response, 
       res.status(409).json({ error: deliveryOpen(delivery.status) ? "Comente pelo menos um momento do vídeo antes de enviar os ajustes." : LOCKED });
       return;
     }
+    const from = await cardStageNow(current, delivery.taskId);
     delivery.status = "ajuste";
     delivery.decidedAt = new Date();
     await delivery.save();
@@ -363,7 +370,7 @@ export async function requestPublicDeliveryChanges(req: Request, res: Response, 
       .sort((a, b) => a.seconds - b.seconds)
       .map((comment) => `• ${formatTimecode(comment.seconds)} — ${comment.text}`)
       .join("\n");
-    await moveTaskToStep(current, delivery.taskId, 2, `Ajustes pedidos pelo cliente (versão ${delivery.version}):\n${list}`, { done: false, label: "Ajuste do cliente" });
+    await decideCard(current, delivery.taskId, from, "changes", `Ajustes pedidos pelo cliente (versão ${delivery.version}):\n${list}`, { label: "Ajuste do cliente" });
     await logActivity(current._id, `Você enviou ${delivery.comments.length} ajuste(s) para ${delivery.title}.`, "delivery_changes");
     await notifyTeam(current, `${current.name} pediu ajustes em ${delivery.title}`, list.slice(0, 500));
     res.json({ data: { ok: true } });
@@ -382,12 +389,78 @@ export async function approvePublicDelivery(req: Request, res: Response, next: N
       res.status(409).json({ error: delivery.status === "aprovado" ? "Este vídeo já foi aprovado." : LOCKED });
       return;
     }
+    const from = await cardStageNow(current, delivery.taskId);
     delivery.status = "aprovado";
     delivery.decidedAt = new Date();
     await delivery.save();
-    await moveTaskToStep(current, delivery.taskId, 4, `Vídeo ${delivery.title} (versão ${delivery.version}) aprovado pelo cliente na Área do cliente.`, { done: true });
+    await decideCard(current, delivery.taskId, from, "approve", `Vídeo ${delivery.title} (versão ${delivery.version}) aprovado pelo cliente na Área do cliente.`);
     await logActivity(current._id, `Você aprovou o vídeo ${delivery.title}.`, "delivery_approved");
     await notifyTeam(current, `${current.name} aprovou o vídeo ${delivery.title}`, `Versão ${delivery.version}`);
+    res.json({ data: { ok: true } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/* ------------------------------ Materiais e imagens para aprovar ------------------------------ */
+
+async function openApproval(req: Request, res: Response) {
+  if (!validId(req.params.id)) {
+    notFound(res, "Material");
+    return null;
+  }
+  const approval = await ClientApproval.findOne({ _id: req.params.id, areaId: area(res)._id });
+  if (!approval) {
+    notFound(res, "Material");
+    return null;
+  }
+  if (!canDecideApproval(approval.status)) {
+    res.status(409).json({ error: approval.status === "aprovado" ? "Este item já foi aprovado." : "Os ajustes deste item já foram enviados." });
+    return null;
+  }
+  return approval;
+}
+
+/** POST /public/client-area/:token/approvals/:id/approve — aprovado: o cartão vai para a próxima etapa. */
+export async function approvePublicApproval(req: Request, res: Response, next: NextFunction) {
+  try {
+    const current = area(res);
+    const approval = await openApproval(req, res);
+    if (!approval) return;
+    const from = await cardStageNow(current, approval.taskId);
+    approval.status = "aprovado";
+    approval.decidedAt = new Date();
+    await approval.save();
+    const what = `${APPROVAL_KIND_LABELS[approval.kind]} ${approval.title}`;
+    const moved = await decideCard(current, approval.taskId, from, "approve", `Cliente aprovou ${what} na Área do cliente.`);
+    await logActivity(current._id, `Você aprovou ${approval.kind === "imagem" ? "a imagem" : "o material"} ${approval.title}.`, "approval_approved");
+    await notifyTeam(current, `${current.name} aprovou ${what}`, moved ? `O cartão foi para ${moved.stage.name}.` : "");
+    res.json({ data: { ok: true } });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** POST /public/client-area/:token/approvals/:id/changes { text } — ajustes: o cartão volta uma etapa com o comentário. */
+export async function requestPublicApprovalChanges(req: Request, res: Response, next: NextFunction) {
+  try {
+    const current = area(res);
+    const text = typeof req.body?.text === "string" ? req.body.text.trim().slice(0, 4000) : "";
+    if (!text) {
+      res.status(400).json({ error: "Descreva o que precisa mudar." });
+      return;
+    }
+    const approval = await openApproval(req, res);
+    if (!approval) return;
+    const from = await cardStageNow(current, approval.taskId);
+    approval.status = "ajustes";
+    approval.clientComment = text;
+    approval.decidedAt = new Date();
+    await approval.save();
+    const what = `${APPROVAL_KIND_LABELS[approval.kind]} ${approval.title}`;
+    await decideCard(current, approval.taskId, from, "changes", `Ajustes pedidos pelo cliente em ${what}: ${text}`, { label: "Ajuste do cliente" });
+    await logActivity(current._id, `Você pediu ajustes em ${approval.title}.`, "approval_changes");
+    await notifyTeam(current, `${current.name} pediu ajustes em ${what}`, text.slice(0, 300));
     res.json({ data: { ok: true } });
   } catch (error) {
     next(error);
