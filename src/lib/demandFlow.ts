@@ -59,19 +59,15 @@ export function defaultChangeTarget(phases: Phase[]) {
   return phases.find((phase) => isEditPhaseName(phase.name)) || phases.find((phase) => !isInboxPhaseName(phase.name) && !isFinalPhaseName(phase.name)) || phases[0];
 }
 
-/**
- * Etapas em que "Pedir alteração" NÃO aparece: Caixa de entrada e todas até a etapa de edição
- * (a demanda ainda não foi entregue para revisão). Sem etapa de edição, só a caixa de entrada.
- */
+/** Etapas em que "Pedir alteração" NÃO aparece: só a Caixa de entrada (a demanda ainda nem começou). */
 export function changeRequestExcludedPhaseIds(phases: Phase[]) {
-  const editIndex = phases.findIndex((phase) => isEditPhaseName(phase.name));
-  return phases.filter((phase, index) => isInboxPhaseName(phase.name) || (editIndex >= 0 && index <= editIndex)).map((phase) => String(phase._id));
+  return phases.filter((phase) => isInboxPhaseName(phase.name)).map((phase) => String(phase._id));
 }
 
-/** A demanda pode receber um pedido de alteração? (precisa estar numa etapa do projeto, fora das excluídas) */
+/** A demanda pode receber um pedido de alteração? Em qualquer etapa, menos a Caixa de entrada (sem etapa também pode). */
 export function canRequestChange(phases: Phase[], phaseId: unknown) {
   const phase = phaseById(phases, phaseId);
-  if (!phase) return false;
+  if (!phase) return true;
   return !changeRequestExcludedPhaseIds(phases).includes(String(phase._id));
 }
 

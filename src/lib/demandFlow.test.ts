@@ -50,15 +50,14 @@ describe("etapas finais e caixa de entrada", () => {
 });
 
 describe("pedido de alteração", () => {
-  it("não aparece na caixa de entrada nem até a edição", () => {
-    expect(changeRequestExcludedPhaseIds(phases)).toEqual(["p1", "p2"]);
+  it("só não aparece na caixa de entrada", () => {
+    expect(changeRequestExcludedPhaseIds(phases)).toEqual(["p1"]);
     expect(canRequestChange(phases, "p1")).toBe(false);
-    expect(canRequestChange(phases, "p2")).toBe(false);
+    expect(canRequestChange(phases, "p2")).toBe(true);
     expect(canRequestChange(phases, "p3")).toBe(true);
     expect(canRequestChange(phases, "p4")).toBe(true);
-    expect(canRequestChange(phases, undefined)).toBe(false);
-    // Sem etapa de edição: só a caixa de entrada fica de fora.
-    expect(changeRequestExcludedPhaseIds([{ _id: "a", name: "Caixa de entrada" }, { _id: "b", name: "Gravação" }])).toEqual(["a"]);
+    // Demanda sem etapa também pode.
+    expect(canRequestChange(phases, undefined)).toBe(true);
   });
 
   it("volta para a Edição por padrão, soma etiqueta e rodada, reabre e guarda o comentário", () => {
