@@ -35,6 +35,7 @@ import {
   duplicateToolDocument,
   getToolDocument,
   listToolDocuments,
+  shareScriptWithPeople,
   updateToolDocument,
 } from "../controllers/tool.controller";
 import { readSettings, sendTestEmail, updateSettings } from "../controllers/settings.controller";
@@ -507,6 +508,7 @@ router.post("/tools/:tool/documents/:id/duplicate", duplicateToolDocument);
 router.get("/tools/proposal/documents/:id/share", getProposalShare);
 router.post("/tools/proposal/documents/:id/share", createProposalShare);
 router.delete("/tools/proposal/documents/:id/share", disableProposalShare);
+router.put("/tools/script/documents/:id/people", shareScriptWithPeople);
 router.get("/tools/script/documents/:id/share", getScriptShare);
 router.post("/tools/script/documents/:id/share", createScriptShare);
 router.patch("/tools/script/documents/:id/share", updateScriptShare);

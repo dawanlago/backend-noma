@@ -80,7 +80,7 @@ async function buildSchema() {
     fields: LEAD_FIELDS,
     rules: [
       "Obrigatório: phone ou email.",
-      "phone: telefone brasileiro com DDD, com ou sem 55. Celular com 9 dígitos começando por 9; fixo com 8.",
+      "phone: telefone brasileiro com DDD, com ou sem 55. Celular com 9 dígitos começando por 9; fixo com 8. De outro país: +DDI e o número.",
       "email: formato nome@dominio.com.",
       "O contato é encontrado pelo telefone (ignorando máscara, 55 e o 9 extra) e depois pelo e-mail: nunca é duplicado.",
       "Se o contato já tem negociação aberta, ela é atualizada em vez de criar outra.",

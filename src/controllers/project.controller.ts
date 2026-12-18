@@ -20,6 +20,8 @@ import { DURATION_UNITS, PROJECT_KINDS, sanitizeDuration, type DurationUnit, typ
 import { decorateTasks, memberOrStepFilter, normalizeAssignees, notifyNewMembers } from "../lib/taskAccess";
 import { saveTaskAtomic } from "../lib/taskAtomic";
 import { applyDemandTransitions } from "../lib/demandHistory";
+import { FINISH_STAY, finishDestination } from "../lib/demandFlow";
+import { safeCover } from "../lib/projectCover";
 import { withDemandLinks } from "../lib/taskFields";
 import { clampPercent, countTasks, progressFromCounts, type TaskCounts } from "../lib/projectProgress";
 import { isRecurrence, sanitizeComplexity } from "../lib/projectBoard";
@@ -75,7 +77,10 @@ export function isLinkableTool(value: unknown): value is LinkableTool {
 /** Documentos que o usuário pode ligar: todos (nível "todos" do módulo da ferramenta ou quem vê todos os projetos) ou só os dele. */
 export function linkableDocScope(req: Request, tool: LinkableTool): Record<string, unknown> {
   const level = req.access?.levels[TOOL_MODULES[tool]] || "none";
-  return level === "all" || seesAllProjects(req) ? {} : { ownerId: req.user!._id };
+  if (level === "all" || seesAllProjects(req)) return {};
+  const mine = { ownerId: req.user!._id };
+  // Roteiros compartilhados com a pessoa também podem ser ligados.
+  return tool === "script" ? { $or: [mine, { "sharedWith.userId": req.user!._id }] } : mine;
 }
 
 function validationError(message: string) {
@@ -182,6 +187,11 @@ export async function applyBody(req: Request, project: IProject, input: Record<s
   else if (clientChanged) project.clientName = await clientNameFor(project.contactId, project.companyId);
   const phases = sanitizePhases(body.phases, project.phases);
   if (phases) project.set("phases", phases);
+  if (body.cover !== undefined) project.cover = safeCover(body.cover);
+  // Destino ao finalizar: "stay" ou uma etapa do quadro (etapa apagada volta a perguntar).
+  if (body.finishPhaseId !== undefined || phases) {
+    project.finishPhaseId = finishDestination([...project.phases], body.finishPhaseId !== undefined ? body.finishPhaseId : project.finishPhaseId);
+  }
 }
 
 /** Contagem de tarefas por projeto e etapa, num único aggregate. */
@@ -301,7 +311,7 @@ async function findProject(req: Request) {
 /** Demandas com nomes/fotos do responsável e dos membros (sem o texto dos comentários). */
 async function withTaskNames<T extends { ownerId?: unknown; assigneeIds?: unknown[]; comments?: unknown[] }>(tasks: T[]) {
   const data = await decorateTasks(tasks);
-  return data.map(({ comments: _comments, projectPhases: _phases, ...rest }) => withDemandLinks(rest as typeof rest & { customFields?: { label: string; value: string }[] }));
+  return data.map(({ comments: _comments, projectPhases: _phases, projectFinish: _finish, ...rest }) => withDemandLinks(rest as typeof rest & { customFields?: { label: string; value: string }[] }));
 }
 
 /** Projeto completo: progresso, demandas e títulos dos documentos ligados. */
@@ -683,7 +693,11 @@ export async function updateProjectTask(req: Request, res: Response, next: NextF
     // Etapa final conclui (e grava a data), sair dela reabre; registro de atividades da demanda.
     const phases = project.phases.map((phase) => ({ _id: phase._id, name: phase.name }));
     // Concluir/reabrir pela caixinha leva o cartão para a etapa final (e volta), como nas Atividades.
-    applyDemandTransitions(task, phases, { done: wasDone, phaseId: previousPhase }, req.user, new Date(), { syncPhase: true });
+    applyDemandTransitions(task, phases, { done: wasDone, phaseId: previousPhase }, req.user, new Date(), {
+      syncPhase: true,
+      finish: req.body?.stay === true ? FINISH_STAY : project.finishPhaseId,
+      explicitDone: typeof req.body?.done === "boolean",
+    });
     const reassigned = String(task.ownerId) !== previousOwner;
     // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.
     if (reassigned && task.googleEventId) {

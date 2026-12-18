@@ -346,7 +346,8 @@ export async function createChatLead(req: Request, res: Response, next: NextFunc
       source: "WhatsApp",
       actor: req.user!.name,
       name: contact?.name || chat.name,
-      phone: contact?.phone || chat.phone,
+      // Conversa de outro país: guarda com "+" para o número não ser lido como do Brasil.
+      phone: contact?.phone || (/^55\d{10,11}$/.test(chat.phone) ? chat.phone : `+${chat.phone}`),
       funnelId: isValidObjectId(funnelId) ? new Types.ObjectId(funnelId) : undefined,
       ownerId: req.user!._id,
       notifyOwner: false,

@@ -1,3 +1,4 @@
+import { isForeignPhone } from "./phone";
 import { randomBytes, randomInt } from "crypto";
 import { FORM_FIELD_TARGETS, FORM_FIELD_TYPES, type FormFieldTarget, type FormFieldType } from "../types";
 import type { IFormField, IFormFieldShowIf } from "../models/Form";
@@ -92,9 +93,10 @@ export function isValidEmail(value: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 }
 
-/** Telefone brasileiro: DDD + número (10 ou 11 dígitos), com ou sem +55 e máscara. */
+/** Telefone brasileiro: DDD + número (10 ou 11 dígitos), com ou sem +55 e máscara. De outro país: "+DDI número". */
 export function isValidPhone(value: string) {
   let digits = value.replace(/\D/g, "");
+  if (isForeignPhone(value)) return digits.length >= 8 && digits.length <= 15;
   if ((digits.length === 12 || digits.length === 13) && digits.startsWith("55")) digits = digits.slice(2);
   return /^[1-9]{2}\d{8,9}$/.test(digits) && (digits.length === 10 || digits[2] === "9");
 }

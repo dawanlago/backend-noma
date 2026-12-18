@@ -261,7 +261,7 @@ export async function demandOverview(req: Request, res: Response, next: NextFunc
     const changeLabels = new Set(labels.filter((label) => labelKey(label.name) === labelKey("Alteração")).map((label) => String(label._id)));
     const decorated = await decorateTasks(tasks);
     const { weekEnd, today } = weekWindow();
-    const data = decorated.map(({ projectPhases, ...task }) => {
+    const data = decorated.map(({ projectPhases, projectFinish: _finish, ...task }) => {
       const raw = task as unknown as Record<string, unknown>;
       const labelIds = ((raw.labelIds as unknown[]) || []).map(String);
       const rounds = Number(raw.changeRounds ?? raw.adjustmentRounds ?? 0) || 0;

@@ -36,6 +36,7 @@ import {
 import { projectFiles } from "../controllers/entryFiles.controller";
 import { getOverviewColumns, orderProjectTasks, saveOverviewColumns, setOverviewColumnCards } from "../controllers/projectOverview.controller";
 import { importDemands, listImportTemplates, readDemandSheet } from "../controllers/projectImport.controller";
+import { exportDemands } from "../controllers/projectExport.controller";
 import { createTaskLabel, deleteTaskLabel, listTaskLabels, updateTaskLabel } from "../controllers/taskLabel.controller";
 import { createProjectUpdate, deleteProjectUpdate, listProjectUpdates } from "../controllers/projectUpdate.controller";
 
@@ -93,6 +94,7 @@ privateRouter.delete("/projects/:id/tasks/:taskId", access, deleteProjectTask);
 // Importar demandas de planilha (CSV, XLSX ou link do Google Planilhas).
 privateRouter.post("/projects/:id/import/read", access, readDemandSheet);
 privateRouter.post("/projects/:id/import", access, importDemands);
+privateRouter.get("/projects/:id/export", access, exportDemands);
 privateRouter.get("/projects/:id/import/templates", access, listImportTemplates);
 // Atualizações do dia (projeto ou demanda).
 privateRouter.get("/projects/:id/updates", access, listProjectUpdates);

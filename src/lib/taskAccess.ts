@@ -132,7 +132,7 @@ export async function decorateTasks<T extends DecoratableTask>(tasks: T[]) {
   const [users, leads, projects] = await Promise.all([
     userIds.length ? User.find({ _id: { $in: userIds } }).select("name avatarUrl").lean() : [],
     leadIds.length ? Lead.find({ _id: { $in: leadIds } }).select("name").lean() : [],
-    projectIds.length ? Project.find({ _id: { $in: projectIds } }).select("name phases._id phases.name").lean() : [],
+    projectIds.length ? Project.find({ _id: { $in: projectIds } }).select("name phases._id phases.name finishPhaseId").lean() : [],
   ]);
   const people = new Map(users.map((user) => [String(user._id), { _id: String(user._id), name: user.name, avatarUrl: user.avatarUrl || "" }]));
   const leadNames = new Map(leads.map((lead) => [String(lead._id), lead.name]));
@@ -148,6 +148,7 @@ export async function decorateTasks<T extends DecoratableTask>(tasks: T[]) {
       leadName: task.leadId ? leadNames.get(String(task.leadId)) || "" : "",
       projectName: project?.name || "",
       projectPhases: project ? (project.phases || []).map((phase) => ({ _id: String(phase._id), name: phase.name })) : undefined,
+      projectFinish: project ? project.finishPhaseId || "" : undefined,
       commentsCount: (task.comments || []).length,
       ...(task.steps
         ? {

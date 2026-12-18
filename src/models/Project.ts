@@ -3,7 +3,7 @@ import { tenantPlugin } from "../lib/tenant";
 import { DURATION_UNITS, PROJECT_KINDS, computeEndDate, type DurationUnit, type ProjectKind } from "../lib/projectDuration";
 import { RECURRENCES, type Recurrence } from "../lib/projectBoard";
 import { FileEntrySchema, type IFileEntry } from "./fileEntry";
-import { PROJECT_SECTIONS, type ProjectSection } from "../lib/projectMemberAccess";
+import { STORED_SECTIONS, type ProjectSection } from "../lib/projectMemberAccess";
 
 export const PROJECT_STATUSES = ["planejamento", "em_andamento", "pausado", "concluido", "cancelado"] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
@@ -85,6 +85,10 @@ export interface IProject extends Document {
    * Sem entrada = tudo (comportamento padrão). Responsável, supervisão e admins sempre veem tudo.
    */
   memberAccess: { userId: Types.ObjectId; sections: ProjectSection[] }[];
+  /** Capa do quadro (galeria e cartão), link https. */
+  cover: string;
+  /** Destino do cartão ao finalizar: "" = perguntar, "stay" = fica na etapa, ou o id de uma etapa. */
+  finishPhaseId: string;
   orgId?: Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
@@ -141,13 +145,15 @@ const ProjectSchema = new Schema<IProject>(
         new Schema(
           {
             userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
-            sections: { type: [{ type: String, enum: PROJECT_SECTIONS }], default: [] },
+            sections: { type: [{ type: String, enum: STORED_SECTIONS }], default: [] },
           },
           { _id: false },
         ),
       ],
       default: [],
     },
+    cover: { type: String, trim: true, default: "", maxlength: 2000 },
+    finishPhaseId: { type: String, trim: true, default: "", maxlength: 24 },
   },
   { timestamps: true },
 );

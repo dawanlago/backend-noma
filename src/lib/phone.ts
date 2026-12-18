@@ -13,6 +13,12 @@ export function phoneKey(value: string): string {
   return digits.length >= 8 ? digits.slice(-10) : "";
 }
 
+/** Número de fora do Brasil: escrito com "+" e um DDI que não é 55. */
+export function isForeignPhone(value: string): boolean {
+  const text = String(value || "").trim();
+  return text.startsWith("+") && !text.replace(/\D/g, "").startsWith("55");
+}
+
 export function samePhone(a: string, b: string): boolean {
   const keyA = phoneKey(a);
   return Boolean(keyA) && keyA === phoneKey(b);

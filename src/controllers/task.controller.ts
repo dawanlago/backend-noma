@@ -14,6 +14,7 @@ import { acrossOrgs, currentOrgId } from "../lib/tenant";
 import { MAX_STEPS, applyDemandFields, applyStepChange, reorderSteps, stepDueDate, stepText, withDemandLinks } from "../lib/taskFields";
 import { saveTaskAtomic } from "../lib/taskAtomic";
 import { applyDemandTransitions, historyEntry } from "../lib/demandHistory";
+import { FINISH_STAY } from "../lib/demandFlow";
 import { CHANGE_LABEL_COLOR, CHANGE_LABEL_NAME, canRequestChange, changeRequestText, planChangeRequest } from "../lib/demandFlow";
 import TaskLabel from "../models/TaskLabel";
 import { labelKey } from "../lib/taskLabels";
@@ -56,11 +57,14 @@ async function validUserId(value: unknown) {
   return (await User.exists({ _id: value })) ? new Types.ObjectId(value) : undefined;
 }
 
-/** Etapas (id e nome) do projeto da demanda. */
+/** Etapas (id e nome) do projeto da demanda e o destino dos cartões finalizados. */
+async function projectFlow(projectId: unknown) {
+  const project = projectId ? await Project.findById(projectId).select("phases._id phases.name finishPhaseId").lean() : null;
+  return { phases: (project?.phases || []).map((phase) => ({ _id: phase._id, name: phase.name })), finishPhaseId: project?.finishPhaseId || "" };
+}
+
 async function projectPhases(projectId: unknown) {
-  if (!projectId) return [];
-  const project = await Project.findById(projectId).select("phases._id phases.name").lean();
-  return (project?.phases || []).map((phase) => ({ _id: phase._id, name: phase.name }));
+  return (await projectFlow(projectId)).phases;
 }
 
 async function applyBody(req: Request, task: ITask, body: Record<string, unknown>) {
@@ -201,9 +205,9 @@ export async function getTask(req: Request, res: Response, next: NextFunction) {
       await saveTaskAtomic(task);
     }
     const [data] = await present([task.toObject()], true);
-    // Equipe sem "Documentos e arquivos" no projeto: a demanda vem sem arquivos/anexos/roteiro.
+    // Equipe sem "Arquivos" ou "Roteiro" no projeto: a demanda vem sem eles.
     const sections = await taskSections(req, task);
-    res.json({ data: sections.includes("documentos") ? data : stripTaskDocuments(data as unknown as Record<string, unknown>) });
+    res.json({ data: stripTaskDocuments(data as unknown as Record<string, unknown>, sections) });
   } catch (error) {
     next(error);
   }
@@ -253,11 +257,26 @@ export async function updateTask(req: Request, res: Response, next: NextFunction
     const wasDone = task.done;
     const alertBefore = demandSnapshot(task);
     const previousPhase = task.phaseId;
+    // Atividade sem projeto enviada para um quadro ("Caixa de entrada"): só em projetos a que a pessoa tem acesso.
+    if (!task.projectId && typeof req.body?.projectId === "string" && isValidObjectId(req.body.projectId)) {
+      const project = await Project.findOne({ _id: req.body.projectId, ...projectScope(req) }).select("phases._id leadId").lean();
+      if (!project) {
+        res.status(404).json({ error: "Projeto não encontrado." });
+        return;
+      }
+      task.projectId = project._id;
+      if (project.leadId && !task.leadId) task.leadId = project.leadId;
+      if (project.phases?.[0] && req.body.phaseId === undefined) task.phaseId = project.phases[0]._id;
+    }
     await applyBody(req, task, (req.body || {}) as Record<string, unknown>);
     // Demanda de projeto: etapa final conclui, sair dela reabre; registro de atividades.
-    const phases = task.projectId ? await projectPhases(task.projectId) : [];
+    const { phases, finishPhaseId } = await projectFlow(task.projectId);
     // Concluir/reabrir pelas Atividades também move o cartão no quadro do projeto (etapa final).
-    applyDemandTransitions(task, phases, { done: wasDone, phaseId: previousPhase }, req.user, new Date(), { syncPhase: true });
+    applyDemandTransitions(task, phases, { done: wasDone, phaseId: previousPhase }, req.user, new Date(), {
+      syncPhase: true,
+      finish: req.body?.stay === true ? FINISH_STAY : finishPhaseId,
+      explicitDone: typeof req.body?.done === "boolean",
+    });
     // Quem passou a própria atividade para outra pessoa continua com acesso.
     if (String(task.ownerId) !== previousOwner && previousOwner === String(req.user!._id)) keepActorAccess(req, task);
     // O evento do Google Agenda é do responsável: troca de dono remove do antigo e cria no novo.

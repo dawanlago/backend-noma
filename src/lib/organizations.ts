@@ -137,6 +137,10 @@ export async function migrateToOrganizations(primary: IOrganization) {
       );
     }
   });
+  // "Roteiros" virou um módulo próprio: contas pessoais com briefing continuam com os roteiros.
+  await once("org-modulo-roteiros-v1", async () => {
+    await Organization.updateMany({ modules: "briefing" }, { $addToSet: { modules: "roteiros" } });
+  });
 }
 
 const CONFIG_FIELDS = "-_id -orgId -createdAt -updatedAt -__v";

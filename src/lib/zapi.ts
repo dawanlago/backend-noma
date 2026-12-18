@@ -45,6 +45,8 @@ export async function zapiReady(): Promise<boolean> {
  */
 export function zapiPhone(value: string): string {
   const digits = String(value || "").replace(/\D/g, "").replace(/^0+/, "");
+  // "+351 912 345 678": o número já traz o DDI do país.
+  if (String(value || "").trim().startsWith("+")) return digits.length >= 8 && digits.length <= 15 ? digits : "";
   if (digits.length < 10 || digits.length > 15) return "";
   return digits.length <= 11 ? `55${digits}` : digits;
 }

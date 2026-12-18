@@ -11,7 +11,7 @@ const phases = [
 const actor = { _id: "u1", name: "Ana" };
 
 describe("phaseAfterDoneChange", () => {
-  it("concluir fora de etapa final vai para a primeira etapa final", () => {
+  it("concluir fora de etapa final vai para a etapa final (quando só há uma)", () => {
     expect(phaseAfterDoneChange(phases, "p2", true)?._id).toBe("p4");
     expect(phaseAfterDoneChange(phases, undefined, true)?._id).toBe("p4");
   });
@@ -23,6 +23,17 @@ describe("phaseAfterDoneChange", () => {
   });
   it("reabrir fora de etapa final não move", () => {
     expect(phaseAfterDoneChange(phases, "p2", false)).toBeUndefined();
+  });
+  it("com duas etapas finais e sem destino escolhido, o cartão não vai para nenhuma", () => {
+    const two = [...phases, { _id: "p5", name: "Publicado" }];
+    expect(phaseAfterDoneChange(two, "p2", true)).toBeUndefined();
+    expect(phaseAfterDoneChange(two, "p2", true, "p5")?._id).toBe("p5");
+  });
+  it("vale o destino escolhido no quadro, mesmo que não seja etapa final", () => {
+    expect(phaseAfterDoneChange(phases, "p2", true, "p3")?._id).toBe("p3");
+    expect(phaseAfterDoneChange(phases, "p2", true, "stay")).toBeUndefined();
+    // Etapa apagada: volta à regra padrão.
+    expect(phaseAfterDoneChange(phases, "p2", true, "sumiu")?._id).toBe("p4");
   });
   it("projeto sem etapa final não move", () => {
     const open = [
@@ -55,6 +66,12 @@ describe("applyDemandTransitions com syncPhase (Atividades)", () => {
     applyDemandTransitions(task, phases, { done: false, phaseId: "p2" }, actor, new Date(), { syncPhase: true });
     expect(task.done).toBe(true);
     expect(task.phaseId).toBe("p4");
+  });
+
+  it("concluir escolhendo uma etapa comum mantém concluída", () => {
+    const task = { done: true, phaseId: "p3" as unknown };
+    applyDemandTransitions(task, phases, { done: false, phaseId: "p2" }, actor, new Date(), { syncPhase: true, explicitDone: true });
+    expect(task).toMatchObject({ done: true, phaseId: "p3" });
   });
 
   it("sem syncPhase (quadro do projeto) a etapa não muda ao concluir", () => {

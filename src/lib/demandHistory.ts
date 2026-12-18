@@ -43,13 +43,19 @@ export function applyDemandTransitions(
   previous: { done: boolean; phaseId?: unknown },
   actor: { _id?: unknown; name?: string } | undefined,
   now = new Date(),
-  options: { syncPhase?: boolean } = {},
+  options: {
+    syncPhase?: boolean;
+    /** Destino ao finalizar: o salvo no quadro ou o escolhido agora ("stay" = fica na etapa). */
+    finish?: unknown;
+    /** `done` veio na requisição: a escolha da pessoa vale mais que o efeito da etapa. */
+    explicitDone?: boolean;
+  } = {},
 ): HistoryEntry[] {
   const entries: HistoryEntry[] = [];
   const phaseChanged = String(previous.phaseId || "") !== String(task.phaseId || "");
   // Concluir/reabrir fora do quadro do projeto (Atividades): o cartão acompanha na etapa final.
   if (!phaseChanged && options.syncPhase && task.done !== previous.done) {
-    const target = phaseAfterDoneChange(phases, task.phaseId, task.done);
+    const target = phaseAfterDoneChange(phases, task.phaseId, task.done, options.finish);
     if (target) {
       task.phaseId = target._id;
       entries.push(historyEntry("phase", `movida para ${target.name}`, actor, now));
@@ -57,7 +63,7 @@ export function applyDemandTransitions(
   }
   if (phaseChanged) {
     const effect = doneAfterPhaseChange(phases, previous.phaseId, task.phaseId, task.done);
-    if (effect !== undefined) task.done = effect;
+    if (effect !== undefined && !options.explicitDone) task.done = effect;
     const phase = phaseById(phases, task.phaseId);
     if (phase) entries.push(historyEntry("phase", `movida para ${phase.name}`, actor, now));
   }

@@ -38,6 +38,8 @@ function overlay(target: AccessLevels, source: Record<string, unknown> | undefin
     const level = source?.[key];
     if (ACCESS_LEVELS.includes(level as AccessLevel)) target[key] = level as AccessLevel;
   }
+  // Níveis salvos antes de "Roteiros" ser um acesso próprio: vale o do briefing.
+  if (source && source.roteiros === undefined && ACCESS_LEVELS.includes(source.briefing as AccessLevel)) target.roteiros = source.briefing as AccessLevel;
   return target;
 }
 
@@ -67,7 +69,10 @@ export function accessLevels(
 
 /** Só os módulos em que `levels` difere do padrão da função (é o que fica salvo no vínculo). */
 export function accessOverrides(levels: AccessLevels, defaults: AccessLevels): Partial<AccessLevels> {
-  return Object.fromEntries(MODULES.filter((key) => levels[key] !== defaults[key]).map((key) => [key, levels[key]]));
+  const saved = MODULES.filter((key) => levels[key] !== defaults[key]);
+  // Briefing salvo sem roteiros seria lido como nível antigo (os dois juntos): grava os dois.
+  if (saved.includes("briefing") && !saved.includes("roteiros")) saved.push("roteiros");
+  return Object.fromEntries(saved.map((key) => [key, levels[key]]));
 }
 
 /** Funções personalizadas usadas nos vínculos, por id (de qualquer empresa). */

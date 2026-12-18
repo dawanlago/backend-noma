@@ -1,4 +1,6 @@
 import crypto from "crypto";
+import { isValidPhone } from "./forms";
+import { isForeignPhone } from "./phone";
 
 /**
  * API de automação: tokens, validação do corpo dos leads e limite de requisições.
@@ -144,9 +146,9 @@ export function parseLeadPayload(body: unknown, customKeys: string[]): { value?:
 
   let phone = "";
   if (rawPhone) {
-    const normalized = normalizeBrPhone(rawPhone);
+    const normalized = isForeignPhone(rawPhone) && isValidPhone(rawPhone) ? `+${rawPhone.replace(/\D/g, "")}` : normalizeBrPhone(rawPhone);
     if (normalized) phone = normalized;
-    else errors.push({ field: "phone", message: "Telefone inválido. Use DDD + número, com ou sem 55 (ex.: 11987654321)." });
+    else errors.push({ field: "phone", message: "Telefone inválido. Use DDD + número, com ou sem 55 (ex.: 11987654321), ou +DDI para outros países (ex.: +351912345678)." });
   }
   if (email && !isEmail(email)) errors.push({ field: "email", message: "E-mail inválido." });
   if (!rawPhone && !email) errors.push({ field: "phone", message: "Informe phone ou email." });

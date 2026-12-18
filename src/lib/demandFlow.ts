@@ -124,16 +124,32 @@ export function doneAfterPhaseChange(phases: Phase[], previousPhaseId: unknown, 
   return undefined;
 }
 
+/** Destino do cartão ao finalizar que significa "fica na etapa em que está". */
+export const FINISH_STAY = "stay";
+
+/** Destino salvo no quadro: "stay", uma etapa que existe, ou "" (perguntar). */
+export function finishDestination(phases: Phase[], value: unknown): string {
+  if (value === FINISH_STAY) return FINISH_STAY;
+  return phaseById(phases, value) ? String(value) : "";
+}
+
 /**
- * Efeito inverso: concluir/reabrir a demanda fora do quadro do projeto (ex.: Atividades) leva o cartão
- * para a etapa certa. Concluir fora de uma etapa final vai para a primeira etapa final; reabrir numa
- * etapa final volta para a etapa anterior a ela que não seja final. `undefined` = não move
- * (projeto sem etapa final, ou a demanda já está numa etapa coerente).
+ * Efeito inverso: concluir/reabrir a demanda pela caixinha leva o cartão para a etapa certa.
+ * Ao concluir vale o destino escolhido no quadro (`finish`). Sem escolha, só vai sozinho quando há UMA
+ * etapa final; com duas ou mais (ex.: "Publicado" e "Finalizado") o cartão fica onde está, para nunca
+ * cair numa etapa que ninguém escolheu. Reabrir numa etapa final volta para a anterior que não seja
+ * final. `undefined` = não move.
  */
-export function phaseAfterDoneChange(phases: Phase[], phaseId: unknown, done: boolean): Phase | undefined {
+export function phaseAfterDoneChange(phases: Phase[], phaseId: unknown, done: boolean, finish: unknown = ""): Phase | undefined {
   if (!phases.length) return undefined;
   const inFinal = isFinalPhase(phases, phaseId);
-  if (done) return inFinal ? undefined : phases.find((phase) => isFinalPhaseName(phase.name));
+  if (done) {
+    const chosen = finishDestination(phases, finish);
+    if (chosen === FINISH_STAY) return undefined;
+    if (chosen) return chosen === String(phaseId || "") ? undefined : phaseById(phases, chosen);
+    const finals = phases.filter((phase) => isFinalPhaseName(phase.name));
+    return inFinal || finals.length !== 1 ? undefined : finals[0];
+  }
   if (!inFinal) return undefined;
   const index = phases.findIndex((phase) => String(phase._id) === String(phaseId));
   for (let i = index - 1; i >= 0; i -= 1) if (!isFinalPhaseName(phases[i].name)) return phases[i];

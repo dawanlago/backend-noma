@@ -19,19 +19,19 @@ interface FileOwner {
   save: () => Promise<unknown>;
 }
 
-/** Demanda acessível e com a seção "Documentos e arquivos" liberada no projeto. */
+/** Demanda acessível e com a seção "Arquivos" liberada no projeto. */
 async function taskTarget(req: Request): Promise<FileOwner | null> {
   const task = await findAccessibleTask(req, String(req.params.id));
   if (!task) return null;
-  return (await taskSections(req, task)).includes("documentos") ? task : null;
+  return (await taskSections(req, task)).includes("arquivos") ? task : null;
 }
 
-/** Projeto do alcance da pessoa e com a seção "Documentos e arquivos" liberada. */
+/** Projeto do alcance da pessoa e com a seção "Arquivos" liberada. */
 async function projectTarget(req: Request): Promise<FileOwner | null> {
   if (!isValidObjectId(req.params.id)) return null;
   const project = await Project.findOne({ _id: req.params.id, ...projectScope(req) });
   if (!project) return null;
-  return projectSections(req, project).includes("documentos") ? project : null;
+  return projectSections(req, project).includes("arquivos") ? project : null;
 }
 
 /** Lista devolvida pela API: mais novos primeiro. */
@@ -108,11 +108,11 @@ export async function canOpenFile(req: Request, url: string): Promise<boolean> {
   const tasks = await Task.find({ $or: [{ "files.url": url }, { "attachments.url": url }] }).select("_id").limit(20).lean();
   for (const item of tasks) {
     const task = await findAccessibleTask(req, String(item._id));
-    if (task && (await taskSections(req, task)).includes("documentos")) return true;
+    if (task && (await taskSections(req, task)).includes("arquivos")) return true;
   }
   // Projetos.
   const projects = await Project.find({ "files.url": url, ...projectScope(req) }).select("ownerId supervisorId memberAccess").limit(20).lean();
-  if (projects.some((project) => projectSections(req, project).includes("documentos"))) return true;
+  if (projects.some((project) => projectSections(req, project).includes("arquivos"))) return true;
   // Anotações (anexos) que a pessoa vê.
   if (await Note.exists({ "attachments.url": url, ...(await visibleTo(req)) })) return true;
   // Contratos importados (módulo Contratos).

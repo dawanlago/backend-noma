@@ -1,7 +1,7 @@
 import type { Request } from "express";
 import { Types } from "mongoose";
 import { describe, expect, it } from "vitest";
-import { accessLevels, defaultAccess, sanitizeAccess } from "./access";
+import { accessLevels, accessOverrides, defaultAccess, sanitizeAccess } from "./access";
 import { ownerScope, ownerScopeFor, recordScope } from "./ownership";
 
 describe("níveis de acesso por empresa", () => {
@@ -18,6 +18,15 @@ describe("níveis de acesso por empresa", () => {
     expect(accessLevels({ role: "seller", access: { crm: "all", financeiro: "own" } })).toMatchObject({ crm: "all", financeiro: "own", propostas: "own" });
     expect(accessLevels({ role: "admin", access: { crm: "none" } }).crm).toBe("all");
     expect(accessLevels({ role: "seller", access: { crm: "qualquer" as never } }).crm).toBe("own");
+  });
+
+  it("níveis antigos: roteiros seguem o briefing; depois de salvos, cada um tem o seu", () => {
+    expect(accessLevels({ role: "seller", access: { briefing: "none" } }).roteiros).toBe("none");
+    expect(accessLevels({ role: "seller", access: { briefing: "all" } }).roteiros).toBe("all");
+    expect(accessLevels({ role: "seller", access: { briefing: "none", roteiros: "all" } }).roteiros).toBe("all");
+    const defaults = defaultAccess("seller");
+    const saved = accessOverrides({ ...defaults, briefing: "all" }, defaults);
+    expect(accessLevels({ role: "seller", access: saved })).toMatchObject({ briefing: "all", roteiros: "own" });
   });
 
   it("sanitizeAccess ignora módulos e níveis inválidos", () => {

@@ -2,6 +2,11 @@ import type { NextFunction, Request, Response } from "express";
 import ToolDocument from "../models/ToolDocument";
 import { hasModule } from "../lib/permissions";
 import { ownerScope, recordScope, useModuleScope, withOwnerNames } from "../lib/ownership";
+import { findScript, sanitizeSharedWith, sharedLevel, withShared } from "../lib/scriptAccess";
+import { orgPeopleFilter } from "../lib/orgPeople";
+import { currentOrgId } from "../lib/tenant";
+import { notify } from "../lib/notifications";
+import User from "../models/User";
 import { TOOL_MODULES, type ToolKey } from "../types";
 import { removeProposalShare, shareSummaries } from "./proposalLink.controller";
 import { removeScriptShare, scriptListMeta } from "./scriptLink.controller";
@@ -17,7 +22,9 @@ function toolParam(req: Request, res: Response): ToolKey | null {
     res.status(404).json({ error: "Ferramenta não encontrada." });
     return null;
   }
-  if (!hasModule(req.user!, TOOL_MODULES[tool])) {
+  // Roteiro compartilhado (ou de um projeto da pessoa) abre mesmo sem o módulo Roteiros; findScript confere.
+  const sharedScript = tool === "script" && Boolean(req.params.id) && (req.method === "GET" || req.method === "PATCH");
+  if (!sharedScript && !hasModule(req.user!, TOOL_MODULES[tool])) {
     res.status(403).json({ error: "Seu usuário não tem acesso a esta ferramenta." });
     return null;
   }
@@ -33,7 +40,10 @@ export async function listToolDocuments(req: Request, res: Response, next: NextF
     // Roteiros de um briefing: ?briefingId=
     const briefingId = tool === "script" && typeof req.query.briefingId === "string" ? req.query.briefingId : "";
     const byBriefing = /^[a-f0-9]{24}$/.test(briefingId) ? { "data.briefingId": briefingId } : {};
-    const docs = await ToolDocument.find({ tool, ...ownerScope(req), ...byBriefing })
+    const scope = ownerScope(req);
+    // Roteiros: os da pessoa e os que compartilharam com ela.
+    const reach = tool === "script" && recordScope(req).ownerId ? withShared(scope, req.user!._id) : scope;
+    const docs = await ToolDocument.find({ tool, ...reach, ...byBriefing })
       .select(tool === "script" ? SCRIPT_LIST_FIELDS : "-data")
       .sort({ updatedAt: -1 })
       .lean();
@@ -41,7 +51,14 @@ export async function listToolDocuments(req: Request, res: Response, next: NextF
     if (tool === "script") {
       // Roteiros levam os vínculos (cliente, projeto, demanda) com os nomes atuais e se há link público.
       const meta = await scriptListMeta(docs);
-      res.json({ data: withNames.map(({ data, ...doc }) => ({ ...doc, links: meta.get(String(doc._id)) || null })) });
+      const all = !recordScope(req).ownerId;
+      res.json({
+        data: withNames.map(({ data, ...doc }) => ({
+          ...doc,
+          links: meta.get(String(doc._id)) || null,
+          access: all || String(doc.ownerId) === String(req.user!._id) ? "owner" : sharedLevel(doc.sharedWith, req.user!._id) || "view",
+        })),
+      });
       return;
     }
     if (tool !== "proposal") {
@@ -60,6 +77,16 @@ export async function getToolDocument(req: Request, res: Response, next: NextFun
   try {
     const tool = toolParam(req, res);
     if (!tool) return;
+    if (tool === "script") {
+      const found = await findScript(req, String(req.params.id));
+      if (!found) {
+        res.status(404).json({ error: "Documento não encontrado." });
+        return;
+      }
+      const [script] = await withOwnerNames([found.doc.toObject()]);
+      res.json({ data: { ...script, access: found.right } });
+      return;
+    }
     const doc = await ToolDocument.findOne({ _id: req.params.id, tool, ...recordScope(req) }).lean();
     if (!doc) {
       res.status(404).json({ error: "Documento não encontrado." });
@@ -92,9 +119,14 @@ export async function updateToolDocument(req: Request, res: Response, next: Next
   try {
     const tool = toolParam(req, res);
     if (!tool) return;
-    const doc = await ToolDocument.findOne({ _id: req.params.id, tool, ...recordScope(req) });
+    const found = tool === "script" ? await findScript(req, String(req.params.id)) : null;
+    const doc = tool === "script" ? found?.doc : await ToolDocument.findOne({ _id: req.params.id, tool, ...recordScope(req) });
     if (!doc) {
       res.status(404).json({ error: "Documento não encontrado." });
+      return;
+    }
+    if (found?.right === "view") {
+      res.status(403).json({ error: "Este roteiro foi liberado para você só para leitura. Peça a quem criou para permitir a edição." });
       return;
     }
     if (typeof req.body.title === "string") doc.title = req.body.title;
@@ -103,7 +135,7 @@ export async function updateToolDocument(req: Request, res: Response, next: Next
       doc.markModified("data");
     }
     await doc.save();
-    res.json({ data: doc.toJSON() });
+    res.json({ data: { ...doc.toJSON(), ...(found ? { access: found.right } : {}) } });
   } catch (error) {
     next(error);
   }
@@ -113,7 +145,10 @@ export async function duplicateToolDocument(req: Request, res: Response, next: N
   try {
     const tool = toolParam(req, res);
     if (!tool) return;
-    const source = await ToolDocument.findOne({ _id: req.params.id, tool, ...recordScope(req) }).lean();
+    const source =
+      tool === "script"
+        ? (await findScript(req, String(req.params.id)))?.doc.toObject()
+        : await ToolDocument.findOne({ _id: req.params.id, tool, ...recordScope(req) }).lean();
     if (!source) {
       res.status(404).json({ error: "Documento não encontrado." });
       return;
@@ -142,6 +177,47 @@ export async function deleteToolDocument(req: Request, res: Response, next: Next
     if (tool === "proposal") await removeProposalShare(doc._id);
     if (tool === "script") await removeScriptShare(doc._id);
     res.status(204).send();
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * PUT /tools/script/documents/:id/people { people: [{ userId, level }] } — quem da empresa vê ou edita
+ * o roteiro. Só quem criou (ou quem vê todos os roteiros) define.
+ */
+export async function shareScriptWithPeople(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!hasModule(req.user!, TOOL_MODULES.script)) {
+      res.status(403).json({ error: "Seu usuário não tem acesso a esta ferramenta." });
+      return;
+    }
+    useModuleScope(req, TOOL_MODULES.script);
+    const found = await findScript(req, String(req.params.id));
+    if (!found || found.right !== "owner") {
+      res.status(found ? 403 : 404).json({ error: found ? "Só quem criou o roteiro define quem tem acesso." : "Documento não encontrado." });
+      return;
+    }
+    const wanted = sanitizeSharedWith(req.body?.people, found.doc.ownerId);
+    const orgId = currentOrgId();
+    const valid = await User.find({ _id: { $in: wanted.map((item) => item.userId) }, isActive: { $ne: false }, ...(orgId ? await orgPeopleFilter(orgId) : {}) })
+      .select("_id")
+      .lean();
+    const ids = new Set(valid.map((user) => String(user._id)));
+    const people = wanted.filter((item) => ids.has(item.userId));
+    const before = new Set((found.doc.sharedWith || []).map((item) => String(item.userId)));
+    // Sem mexer na data de alteração: compartilhar não é editar o roteiro.
+    await ToolDocument.updateOne({ _id: found.doc._id }, { $set: { sharedWith: people } }, { timestamps: false });
+    const added = people.map((item) => item.userId).filter((id) => !before.has(id) && id !== String(req.user!._id));
+    if (added.length) {
+      await notify(added, {
+        type: "script_shared",
+        title: `Roteiro compartilhado com você: ${found.doc.title}`,
+        body: `Por ${req.user!.name}.`,
+        link: `/roteiros?id=${found.doc._id}`,
+      });
+    }
+    res.json({ data: { sharedWith: people } });
   } catch (error) {
     next(error);
   }

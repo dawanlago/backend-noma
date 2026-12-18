@@ -17,6 +17,8 @@ export const MODULES = [
   "orcamento",
   "contratos",
   "briefing",
+  /** Roteiros: antes seguiam o acesso do briefing (lib/access mantém os níveis já salvos). */
+  "roteiros",
   "projetos",
   "financeiro",
   /** Planejamento Estratégico (Gestão): só administradores por padrão (dados financeiros e remuneração). */
@@ -40,6 +42,7 @@ const COMMERCIAL: ModuleKey[] = [
   "orcamento",
   "contratos",
   "briefing",
+  "roteiros",
   "projetos",
   "base",
   "produtos",
@@ -57,8 +60,7 @@ export const TOOL_MODULES: Record<ToolKey, ModuleKey> = {
   contract: "contratos",
   budget: "orcamento",
   briefing: "briefing",
-  // Roteiros seguem as permissões do briefing.
-  script: "briefing",
+  script: "roteiros",
 };
 
 /** Etapas do antigo funil fixo; usadas para migrar os leads para o funil padrão. */
