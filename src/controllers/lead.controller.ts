@@ -14,6 +14,7 @@ import { firstOpenStage, firstStageOfKind } from "../lib/funnels";
 import { leadContactIds, leadsWithContact, nextLeadContacts } from "../lib/leadContacts";
 import { ownerScope, recordScope } from "../lib/ownership";
 import type { LeadStatus } from "../types";
+import { orgPeopleFilter } from "../lib/orgPeople";
 
 const TEMPERATURES = ["cold", "warm", "hot"];
 
@@ -164,7 +165,7 @@ async function changeOwner(req: Request, lead: ILead): Promise<{ status: number;
   if (req.scopeLevel !== "all") return { status: 403, error: "Só quem vê todas as negociações pode trocar o responsável." };
   const orgId = req.access?.org._id;
   const user = ownerId
-    ? await User.findOne({ _id: ownerId, isActive: { $ne: false }, $or: [{ "memberships.orgId": orgId }, { isSuperAdmin: true }] }).select("name").lean()
+    ? await User.findOne({ _id: ownerId, isActive: { $ne: false }, ...(await orgPeopleFilter(orgId)) }).select("name").lean()
     : null;
   if (!user) return { status: 400, error: "Usuário não encontrado nesta empresa." };
   lead.ownerId = user._id;

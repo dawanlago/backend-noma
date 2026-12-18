@@ -17,6 +17,7 @@ import {
   notesMembersOf,
   spaceRoleOf,
 } from "../lib/noteSpaces";
+import { orgPeopleFilter } from "../lib/orgPeople";
 
 /*
  * Espaços (antigas "Anotações"): grupos de pessoas com páginas, mural e conversa.
@@ -78,7 +79,7 @@ async function validMembers(req: Request, value: unknown) {
   const ids = [...new Set(value.map(String).filter((id) => isValidObjectId(id)))];
   if (!ids.length) return [];
   const orgId = req.access!.org._id;
-  const users = await User.find({ _id: { $in: ids }, isActive: { $ne: false }, $or: [{ "memberships.orgId": orgId }, { isSuperAdmin: true }] })
+  const users = await User.find({ _id: { $in: ids }, isActive: { $ne: false }, ...(await orgPeopleFilter(orgId)) })
     .select("_id")
     .lean();
   return users.map((user) => user._id);

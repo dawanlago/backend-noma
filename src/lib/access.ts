@@ -117,6 +117,20 @@ async function activeOrganizations(): Promise<IOrganization[]> {
   return lean.map((item) => Organization.hydrate(item));
 }
 
+/** A cortesia da conta terminou? */
+export function accessEnded(org: { accessUntil?: Date | null }, now = Date.now()) {
+  return Boolean(org.accessUntil && new Date(org.accessUntil).getTime() <= now);
+}
+
+/** Mensagem para quem ficou sem nenhuma empresa: diferencia a cortesia que terminou. */
+export async function noAccessMessage(user: Pick<IUser, "memberships">): Promise<string> {
+  const ids = (user.memberships || []).map((item) => String(item.orgId));
+  const ended = (await activeOrganizations()).find((org) => ids.includes(String(org._id)) && accessEnded(org));
+  if (!ended) return "Seu usuário não tem acesso a nenhuma empresa. Fale com um administrador.";
+  const date = new Date(ended.accessUntil!).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+  return `O acesso da conta "${ended.name}" terminou em ${date}. Fale com a Noma para renovar.`;
+}
+
 /**
  * Empresa ativa e acesso do usuário nela. Usa a empresa pedida (header X-Org-Id) se ele
  * tiver acesso; senão, a primeira disponível. null = usuário sem nenhuma empresa.
@@ -125,13 +139,14 @@ export async function resolveAccess(user: IUser, requestedOrgId?: unknown): Prom
   const all = await activeOrganizations();
   const memberships = user.memberships || [];
   const membershipOf = (org: IOrganization): Pick<IMembership, "role" | "roleId" | "access"> | undefined =>
-    user.isSuperAdmin ? { role: "admin", roleId: null, access: {} } : memberships.find((item) => String(item.orgId) === String(org._id));
-  const available = all.filter((org) => membershipOf(org));
+    // Conta externa (cliente do backoffice): só por vínculo, mesmo para o administrador geral.
+    user.isSuperAdmin && !org.external ? { role: "admin", roleId: null, access: {} } : memberships.find((item) => String(item.orgId) === String(org._id));
+  const available = all.filter((org) => membershipOf(org) && !accessEnded(org));
   if (!available.length) return null;
   const requested = typeof requestedOrgId === "string" && isValidObjectId(requestedOrgId) ? requestedOrgId : "";
   const org = available.find((item) => String(item._id) === requested) || available[0];
   const membership = membershipOf(org)!;
-  const roles = await customRolesOf(user.isSuperAdmin ? [] : memberships);
+  const roles = await customRolesOf(memberships);
   const custom = membership.roleId ? roles.get(String(membership.roleId)) : undefined;
   return {
     org,

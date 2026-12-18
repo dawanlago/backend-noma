@@ -8,6 +8,7 @@ import { migrateContacts } from "./contactMigrations";
 import { migrateLeadContacts } from "./leadContacts";
 import { migrateNoteShares } from "./noteMigrations";
 import { seedAdminUser } from "./seedAdmin";
+import { seedBackofficeAccounts } from "./seedBackoffice";
 import { runWithOrg } from "./tenant";
 import {
   migrateFinanceCashbox,
@@ -70,6 +71,7 @@ async function runMigrations() {
   const primary = await ensurePrimaryOrganization();
   await deactivateEmptyDuplicates(primary).catch((error) => console.error("[empresas:duplicada]", error));
   await seedAdminUser();
+  await seedBackofficeAccounts();
   // As migrações de dados antigos só valem para a primeira empresa.
   await runWithOrg(primary._id, async () => {
     await seedOptionLists();

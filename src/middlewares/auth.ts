@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { env } from "../config/env";
-import { resolveAccess } from "../lib/access";
+import { noAccessMessage, resolveAccess } from "../lib/access";
 import { userCache } from "../lib/authCache";
 import { runWithOrg } from "../lib/tenant";
 import { MODULES } from "../types";
@@ -42,7 +42,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
 
     const access = await resolveAccess(user, req.headers["x-org-id"]);
     if (!access) {
-      res.status(403).json({ error: "Seu usuário não tem acesso a nenhuma empresa. Fale com um administrador." });
+      res.status(403).json({ error: await noAccessMessage(user) });
       return;
     }
 

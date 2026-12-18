@@ -22,7 +22,7 @@ function orgJson(org: IOrganization | Record<string, unknown>) {
 export async function listOrgs(req: Request, res: Response, next: NextFunction) {
   try {
     if (req.user!.isSuperAdmin) {
-      const orgs = await Organization.find().sort({ order: 1, createdAt: 1 }).lean();
+      const orgs = await Organization.find({ external: { $ne: true } }).sort({ order: 1, createdAt: 1 }).lean();
       res.json({ data: orgs.map((org) => orgJson(org as never)) });
       return;
     }
@@ -62,7 +62,7 @@ export async function createOrg(req: Request, res: Response, next: NextFunction)
 export async function updateOrg(req: Request, res: Response, next: NextFunction) {
   try {
     if (!requireSuper(req, res)) return;
-    const org = await Organization.findById(req.params.id);
+    const org = await Organization.findOne({ _id: req.params.id, external: { $ne: true } });
     if (!org) {
       res.status(404).json({ error: "Empresa não encontrada." });
       return;
@@ -90,7 +90,7 @@ export async function updateOrg(req: Request, res: Response, next: NextFunction)
 
 async function deletableOrg(req: Request, res: Response) {
   if (!requireSuper(req, res)) return null;
-  const org = isValidObjectId(req.params.id) ? await Organization.findById(req.params.id) : null;
+  const org = isValidObjectId(req.params.id) ? await Organization.findOne({ _id: req.params.id, external: { $ne: true } }) : null;
   if (!org) {
     res.status(404).json({ error: "Empresa não encontrada." });
     return null;

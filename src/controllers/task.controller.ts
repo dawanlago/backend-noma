@@ -32,6 +32,7 @@ import {
   taskSections,
 } from "../lib/taskAccess";
 import { projectSections } from "../lib/projectAccess";
+import { orgPeopleFilter } from "../lib/orgPeople";
 
 /** Quem vê todas as atividades da empresa (admin ou equivalente). */
 function seesAllTasks(req: Request) {
@@ -45,7 +46,7 @@ async function validOrgUserId(value: unknown) {
   const exists = await User.exists({
     _id: value,
     isActive: { $ne: false },
-    ...(orgId ? { $or: [{ "memberships.orgId": new Types.ObjectId(orgId) }, { isSuperAdmin: true }] } : {}),
+    ...(orgId ? await orgPeopleFilter(orgId) : {}),
   });
   return exists ? new Types.ObjectId(value) : undefined;
 }

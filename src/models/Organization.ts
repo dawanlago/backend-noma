@@ -15,6 +15,10 @@ export interface IOrganization extends Document {
   kind: "empresa" | "pessoal";
   /** Módulos ativos de uma conta pessoal (empresa ignora: tem todos). */
   modules: string[];
+  /** Conta de cliente criada no backoffice: isolada das empresas da casa (nem o administrador geral entra). */
+  external: boolean;
+  /** Fim do acesso (cortesia com validade). null = sem limite. */
+  accessUntil?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -29,6 +33,8 @@ const OrganizationSchema = new Schema<IOrganization>(
     order: { type: Number, default: 0 },
     kind: { type: String, enum: ["empresa", "pessoal"], default: "empresa" },
     modules: { type: [String], default: [] },
+    external: { type: Boolean, default: false },
+    accessUntil: { type: Date, default: null },
   },
   { timestamps: true },
 );

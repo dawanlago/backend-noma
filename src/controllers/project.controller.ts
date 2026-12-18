@@ -27,6 +27,7 @@ import { currentOrgId } from "../lib/tenant";
 import { TOOL_MODULES } from "../types";
 import { onDemandCompleted } from "../lib/demandCompletion";
 import { demandSnapshot, emitDemandChanges } from "../lib/alerts/events";
+import { orgPeopleFilter } from "../lib/orgPeople";
 
 /** Equipe do projeto: só usuários ativos da empresa (até 30), sem repetir. */
 async function validMembers(value: unknown): Promise<Types.ObjectId[]> {
@@ -37,7 +38,7 @@ async function validMembers(value: unknown): Promise<Types.ObjectId[]> {
   const users = await User.find({
     _id: { $in: ids },
     isActive: { $ne: false },
-    ...(orgId ? { $or: [{ "memberships.orgId": new Types.ObjectId(orgId) }, { isSuperAdmin: true }] } : {}),
+    ...(orgId ? await orgPeopleFilter(orgId) : {}),
   })
     .select("_id")
     .lean();

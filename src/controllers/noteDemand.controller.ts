@@ -21,6 +21,7 @@ import Note, { type INoteDemand } from "../models/Note";
 import Task from "../models/Task";
 import User from "../models/User";
 import { visibleTo, withNames } from "./note.controller";
+import { orgPeopleFilter } from "../lib/orgPeople";
 
 /*
  * Demandas da ata: POST /notes/:id/demands/extract separa o que é tarefa na anotação (por padrão
@@ -34,7 +35,7 @@ const normalizeTitle = (text: string) => text.normalize("NFD").replace(/[̀-ͯ]/
 /** Usuários ativos da empresa atual (para sugerir e validar o responsável). */
 async function orgUsers(req: Request) {
   const orgId = req.access!.org._id;
-  return User.find({ isActive: true, $or: [{ "memberships.orgId": orgId }, { isSuperAdmin: true }] })
+  return User.find({ isActive: true, ...(await orgPeopleFilter(orgId)) })
     .select("name isSuperAdmin memberships.orgId")
     .lean();
 }

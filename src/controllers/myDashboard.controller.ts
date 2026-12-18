@@ -27,6 +27,7 @@ import Task from "../models/Task";
 import TaskLabel from "../models/TaskLabel";
 import TimeEntry from "../models/TimeEntry";
 import User, { type IUser } from "../models/User";
+import { orgPeopleFilter } from "../lib/orgPeople";
 
 class DashError extends Error {
   constructor(
@@ -54,7 +55,7 @@ export function canViewOthers(req: Pick<Request, "user" | "access">): boolean {
 }
 
 /** Filtro de quem está na empresa ativa (membros e administradores gerais). */
-const inOrg = (orgId: string) => ({ $or: [{ "memberships.orgId": new Types.ObjectId(orgId) }, { isSuperAdmin: true }] });
+const inOrg = orgPeopleFilter;
 
 /** Pessoa do painel: a própria, ou (para quem pode) a do ?userId=, sempre da empresa ativa. */
 async function resolveTarget(req: Request): Promise<IUser> {
@@ -63,7 +64,7 @@ async function resolveTarget(req: Request): Promise<IUser> {
   if (!requested || requested === String(me._id)) return me;
   if (!canViewOthers(req)) throw new DashError(403, "Você só pode ver o seu próprio painel.");
   if (!isValidObjectId(requested)) throw new DashError(404, "Usuário não encontrado.");
-  const target = await User.findOne({ _id: requested, isActive: true, ...inOrg(String(req.access!.org._id)) });
+  const target = await User.findOne({ _id: requested, isActive: true, ...(await inOrg(String(req.access!.org._id))) });
   if (!target) throw new DashError(404, "Usuário não encontrado.");
   return target;
 }

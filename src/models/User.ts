@@ -53,6 +53,8 @@ export interface IUser extends Document {
   /** Redefinição de senha: hash do código enviado por e-mail e validade. */
   resetTokenHash?: string;
   resetTokenExpiresAt?: Date;
+  /** Último uso do sistema (atualizado no máximo uma vez por hora). */
+  lastSeenAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
   comparePassword(plainPassword: string): Promise<boolean>;
@@ -105,6 +107,7 @@ const UserSchema = new Schema<IUser>(
       demandCompleted: { type: Boolean, default: true },
     },
     lastDigestDate: { type: String, default: "" },
+    lastSeenAt: { type: Date, default: null },
     resetTokenHash: { type: String, select: false },
     resetTokenExpiresAt: { type: Date, select: false },
   },

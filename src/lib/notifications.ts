@@ -4,6 +4,7 @@ import User from "../models/User";
 import { deliverSpaceAlert, type SpaceNotifyInput } from "./alerts/deliver";
 import { emailConfigured, sendMail } from "./email";
 import { currentOrgId } from "./tenant";
+import { isExternalOrg } from "./orgPeople";
 
 export interface NotifyInput {
   type: string;
@@ -70,7 +71,7 @@ export async function notify(userIds: (Types.ObjectId | string | undefined | nul
 export async function orgAdmins(): Promise<string[]> {
   const orgId = currentOrgId();
   if (!orgId) return [];
-  const users = await User.find({ isActive: true, $or: [{ isSuperAdmin: true }, { memberships: { $elemMatch: { orgId, role: "admin" } } }] })
+  const users = await User.find({ isActive: true, $or: [...((await isExternalOrg(orgId)) ? [] : [{ isSuperAdmin: true }]), { memberships: { $elemMatch: { orgId, role: "admin" } } }] })
     .select("_id")
     .lean();
   return users.map((user) => String(user._id));

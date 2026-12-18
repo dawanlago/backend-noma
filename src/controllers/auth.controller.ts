@@ -4,8 +4,8 @@ import jwt, { type SignOptions } from "jsonwebtoken";
 import { isAllowedOrigin } from "../config/cors";
 import { env } from "../config/env";
 import { emailConfigured, sendMail } from "../lib/email";
-import User from "../models/User";
-import { resolveAccess, sessionUser } from "../lib/access";
+import User, { type IUser } from "../models/User";
+import { noAccessMessage, resolveAccess, sessionUser } from "../lib/access";
 
 function createToken(userId: string) {
   return jwt.sign({ userId }, env.jwtSecret, {
@@ -34,10 +34,11 @@ export async function login(req: Request, res: Response, next: NextFunction) {
 
     const access = await resolveAccess(user, req.headers["x-org-id"]);
     if (!access) {
-      res.status(403).json({ error: "Seu usuário não tem acesso a nenhuma empresa. Fale com um administrador." });
+      res.status(403).json({ error: await noAccessMessage(user) });
       return;
     }
 
+    await touchLastSeen(user);
     const token = createToken(user._id.toString());
 
     res.json({
@@ -49,7 +50,14 @@ export async function login(req: Request, res: Response, next: NextFunction) {
   }
 }
 
-export function me(req: Request, res: Response) {
+/** Marca o último uso (no máximo uma vez por hora). Direto na coleção: não mexe em `updatedAt` nem limpa o cache. */
+async function touchLastSeen(user: IUser) {
+  if (user.lastSeenAt && Date.now() - new Date(user.lastSeenAt).getTime() < 3_600_000) return;
+  await User.collection.updateOne({ _id: user._id }, { $set: { lastSeenAt: new Date() } }).catch(() => undefined);
+}
+
+export async function me(req: Request, res: Response) {
+  await touchLastSeen(req.user!);
   res.json({ user: sessionUser(req.user!, req.access!) });
 }
 
@@ -60,10 +68,10 @@ function passwordError(password: string) {
   return password.length < MIN_PASSWORD ? `A senha precisa ter pelo menos ${MIN_PASSWORD} caracteres.` : "";
 }
 
-const hashToken = (token: string) => crypto.createHash("sha256").update(token).digest("hex");
+export const hashToken = (token: string) => crypto.createHash("sha256").update(token).digest("hex");
 
 /** Endereço do sistema para montar o link: o site de onde veio o pedido (se confiável) ou o FRONTEND_URL. */
-function appUrl(req: Request) {
+export function appUrl(req: Request) {
   const origin = req.headers.origin;
   return (origin && isAllowedOrigin(origin) ? origin : env.frontendUrl).replace(/\/+$/, "");
 }
@@ -86,7 +94,9 @@ export async function forgotPassword(req: Request, res: Response, next: NextFunc
     const user = await User.findOne({ email, isActive: true }).select("+resetTokenExpiresAt");
     // Pedido repetido em menos de 2 minutos: não manda outro e-mail (evita abuso).
     const lastRequest = user?.resetTokenExpiresAt ? user.resetTokenExpiresAt.getTime() - RESET_MINUTES * 60_000 : 0;
-    if (user && Date.now() - lastRequest > 2 * 60_000) {
+    // (Convite com validade longa deixa `lastRequest` no futuro: não conta como pedido recente.)
+    const since = Date.now() - lastRequest;
+    if (user && !(since >= 0 && since < 2 * 60_000)) {
       const token = crypto.randomBytes(32).toString("base64url");
       user.resetTokenHash = hashToken(token);
       user.resetTokenExpiresAt = new Date(Date.now() + RESET_MINUTES * 60_000);

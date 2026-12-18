@@ -41,6 +41,7 @@ import {
 } from "../lib/noteMentions";
 import { diffSteps, hasStepChanges, planStepSync, type SyncChecklistItem } from "../lib/noteStepSync";
 import { MAX_STEPS, applyStepChange } from "../lib/taskFields";
+import { orgPeopleFilter } from "../lib/orgPeople";
 
 /*
  * Notas e pareceres. Cada nota é de quem escreveu; pode ficar num espaço (grupo de pessoas) e,
@@ -539,7 +540,7 @@ export async function shareNote(req: Request, res: Response, next: NextFunction)
     const valid =
       isValidObjectId(userId) &&
       userId !== String(req.user!._id) &&
-      (await User.exists({ _id: userId, $or: [{ "memberships.orgId": orgId }, { isSuperAdmin: true }] }));
+      (await User.exists({ _id: userId, ...(await orgPeopleFilter(orgId)) }));
     if (!valid) {
       res.status(400).json({ error: "Escolha um usuário válido." });
       return;

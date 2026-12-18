@@ -22,6 +22,7 @@ import {
   type ImportTemplate,
   type TableRow,
 } from "../lib/demandImport";
+import { orgPeopleFilter } from "../lib/orgPeople";
 
 async function findProject(req: Request) {
   if (!isValidObjectId(req.params.id)) return null;
@@ -189,7 +190,7 @@ async function orgPeople() {
   const users = await User.find({
     isActive: { $ne: false },
     // Mesma regra da equipe do projeto: membros da empresa (e o super admin).
-    ...(orgId ? { $or: [{ "memberships.orgId": new Types.ObjectId(orgId) }, { isSuperAdmin: true }] } : {}),
+    ...(orgId ? await orgPeopleFilter(orgId) : {}),
   })
     .select("name email")
     .limit(1000)

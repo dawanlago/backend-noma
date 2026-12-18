@@ -5,6 +5,7 @@ import { acrossOrgs } from "../lib/tenant";
 import Role from "../models/Role";
 import User, { type IMembership, type IUser } from "../models/User";
 import { MODULES, type UserRole } from "../types";
+import { orgPeopleFilter } from "../lib/orgPeople";
 
 const ROLES: UserRole[] = ["admin", "manager", "seller"];
 
@@ -49,7 +50,24 @@ const rolesOfUsers = (users: IUser[]) => customRolesOf(users.flatMap((user) => u
 const orgOf = (req: Request) => String(req.access!.org._id);
 
 /** Usuários de qualquer empresa que o administrador gerencia (e os administradores gerais). */
-const managedFilter = (managed: string[]) => ({ $or: [{ "memberships.orgId": { $in: managed } }, { isSuperAdmin: true }] });
+const managedFilter = (req: Request, managed: string[]) => ({
+  $or: [{ "memberships.orgId": { $in: managed } }, ...(req.access!.org.external ? [] : [{ isSuperAdmin: true }])],
+});
+
+/**
+ * Quem pode mexer no login (e-mail, senha, bloqueio) de alguém: a própria pessoa, o administrador geral ou o
+ * administrador de TODAS as empresas dela. Sem isso, bastaria convidar um e-mail que já existe (ou estar na
+ * mesma empresa de um administrador geral) para trocar a senha dele e entrar no lugar.
+ */
+export function canEditLogin(
+  editor: { _id: unknown; isSuperAdmin?: boolean },
+  target: { _id: unknown; isSuperAdmin?: boolean; memberships?: { orgId: unknown }[] },
+  managed: string[],
+) {
+  if (editor.isSuperAdmin || String(editor._id) === String(target._id)) return true;
+  if (target.isSuperAdmin) return false;
+  return (target.memberships || []).every((item) => managed.includes(String(item.orgId)));
+}
 
 /**
  * GET /users — na empresa ativa: quem tem acesso a ela (filtros por responsável etc.).
@@ -59,7 +77,7 @@ export async function listUsers(req: Request, res: Response, next: NextFunction)
   try {
     const orgId = orgOf(req);
     const managed = req.query.scope === "managed" && req.user!.role === "admin" ? managedOrgIds(req) : [];
-    const filter = managed.length ? managedFilter(managed) : { $or: [{ "memberships.orgId": orgId }, { isSuperAdmin: true }] };
+    const filter = managed.length ? managedFilter(req, managed) : await orgPeopleFilter(orgId);
     const users = await User.find(filter).sort({ createdAt: -1 });
     const roles = await rolesOfUsers(users);
     res.json({ data: users.map((user) => inOrg(user, orgId, managed, roles)) });
@@ -71,7 +89,7 @@ export async function listUsers(req: Request, res: Response, next: NextFunction)
 export async function getUser(req: Request, res: Response, next: NextFunction) {
   try {
     const orgId = orgOf(req);
-    const user = await User.findOne({ _id: req.params.id, $or: [{ "memberships.orgId": orgId }, { isSuperAdmin: true }] });
+    const user = await User.findOne({ _id: req.params.id, ...(await orgPeopleFilter(orgId)) });
     if (!user) {
       res.status(404).json({ error: "Usuário não encontrado." });
       return;
@@ -190,7 +208,7 @@ export async function updateUser(req: Request, res: Response, next: NextFunction
   try {
     const orgId = orgOf(req);
     const managed = managedOrgIds(req);
-    const user = await User.findOne({ _id: req.params.id, ...managedFilter(managed) });
+    const user = await User.findOne({ _id: req.params.id, ...managedFilter(req, managed) });
     if (!user) {
       res.status(404).json({ error: "Usuário não encontrado." });
       return;
@@ -198,6 +216,14 @@ export async function updateUser(req: Request, res: Response, next: NextFunction
     const profile = profileFrom(req.body);
     const isSelf = String(user._id) === String(req.user!._id);
     const changesAccess = req.body.memberships !== undefined || req.body.role !== undefined || req.body.access !== undefined || req.body.permissions !== undefined;
+    const changesLogin =
+      Boolean(profile.password) ||
+      (profile.email !== undefined && String(profile.email).trim().toLowerCase() !== user.email) ||
+      (profile.isActive !== undefined && profile.isActive !== user.isActive);
+    if (changesLogin && !canEditLogin(req.user!, user, managed)) {
+      res.status(403).json({ error: "Esta pessoa também usa outra empresa: só ela pode trocar o próprio e-mail e senha." });
+      return;
+    }
     Object.assign(user, profile);
     // O administrador geral é admin em todas as empresas: os vínculos dele não mudam aqui.
     if (!user.isSuperAdmin && changesAccess) {

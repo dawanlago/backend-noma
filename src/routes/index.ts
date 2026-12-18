@@ -213,6 +213,7 @@ import * as planningRoutes from "./planning";
 import * as alertRoutes from "./alerts";
 import * as clientAreaRoutes from "./clientArea";
 import * as baseLibraryRoutes from "./baseLibrary";
+import { router as backofficeRouter } from "./backoffice";
 
 const router = Router();
 
@@ -260,6 +261,9 @@ router.use(assinafyRoutes.publicRouter);
 router.use(automationRoutes.publicRouter);
 // Área do cliente (link mágico por token, sem login).
 router.use(clientAreaRoutes.publicRouter);
+
+// Backoffice da Noma: sessão própria, antes do login do sistema.
+router.use(backofficeRouter);
 
 router.use(requireAuth);
 
