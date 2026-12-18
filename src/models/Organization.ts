@@ -19,6 +19,10 @@ export interface IOrganization extends Document {
   external: boolean;
   /** Fim do acesso (cortesia com validade). null = sem limite. */
   accessUntil?: Date | null;
+  /** Bloqueada no backoffice (ninguém entra; os dados ficam). */
+  blockedAt?: Date | null;
+  /** Responsável pela conta, para o backoffice falar e cobrar. */
+  contact?: { name: string; email: string; phone: string };
   createdAt: Date;
   updatedAt: Date;
 }
@@ -35,6 +39,12 @@ const OrganizationSchema = new Schema<IOrganization>(
     modules: { type: [String], default: [] },
     external: { type: Boolean, default: false },
     accessUntil: { type: Date, default: null },
+    blockedAt: { type: Date, default: null },
+    contact: {
+      name: { type: String, default: "" },
+      email: { type: String, default: "" },
+      phone: { type: String, default: "" },
+    },
   },
   { timestamps: true },
 );

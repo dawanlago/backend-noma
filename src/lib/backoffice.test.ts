@@ -76,6 +76,7 @@ describe("backoffice: cortesias", () => {
     const revokedAt = new Date("2026-12-05T12:00:00Z");
     expect(courtesyAccessUntil({ ...item, endsAt: "", revokedAt })).toBe(revokedAt);
     expect(accessEnded({ accessUntil: null })).toBe(false);
+    expect(accessEnded({ accessUntil: null, blockedAt: new Date() })).toBe(true);
   });
 });
 

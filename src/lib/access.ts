@@ -117,9 +117,9 @@ async function activeOrganizations(): Promise<IOrganization[]> {
   return lean.map((item) => Organization.hydrate(item));
 }
 
-/** A cortesia da conta terminou? */
-export function accessEnded(org: { accessUntil?: Date | null }, now = Date.now()) {
-  return Boolean(org.accessUntil && new Date(org.accessUntil).getTime() <= now);
+/** A conta está sem acesso? (bloqueada no backoffice ou com a cortesia terminada) */
+export function accessEnded(org: { accessUntil?: Date | null; blockedAt?: Date | null }, now = Date.now()) {
+  return Boolean(org.blockedAt) || Boolean(org.accessUntil && new Date(org.accessUntil).getTime() <= now);
 }
 
 /** Mensagem para quem ficou sem nenhuma empresa: diferencia a cortesia que terminou. */
@@ -127,6 +127,7 @@ export async function noAccessMessage(user: Pick<IUser, "memberships">): Promise
   const ids = (user.memberships || []).map((item) => String(item.orgId));
   const ended = (await activeOrganizations()).find((org) => ids.includes(String(org._id)) && accessEnded(org));
   if (!ended) return "Seu usuário não tem acesso a nenhuma empresa. Fale com um administrador.";
+  if (ended.blockedAt) return `A conta "${ended.name}" está bloqueada. Fale com a Noma para liberar.`;
   const date = new Date(ended.accessUntil!).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
   return `O acesso da conta "${ended.name}" terminou em ${date}. Fale com a Noma para renovar.`;
 }

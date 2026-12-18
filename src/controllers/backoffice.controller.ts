@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import type { NextFunction, Request, Response } from "express";
 import { isValidObjectId, Types } from "mongoose";
-import { BUILTIN_ROLE_NAMES } from "../lib/access";
+import { accessEnded, BUILTIN_ROLE_NAMES } from "../lib/access";
 import {
   addDays,
   addMonths,
@@ -31,7 +31,7 @@ import {
   type ICharge,
   type ICourtesy,
 } from "../models/Backoffice";
-import Organization from "../models/Organization";
+import Organization, { type IOrganization } from "../models/Organization";
 import User from "../models/User";
 import { appUrl, hashToken } from "./auth.controller";
 
@@ -109,23 +109,223 @@ export const listUsers = handle(async (req, res) => {
   });
 });
 
-/** GET /backoffice/accounts — contas (empresas) para os seletores. */
+/** "blocked" (bloqueada à mão), "ended" (cortesia terminou), "inactive" (desativada no sistema) ou "active". */
+function accountState(org: { isActive: boolean; blockedAt?: Date | null; accessUntil?: Date | null }) {
+  if (org.blockedAt) return "blocked";
+  if (accessEnded(org)) return "ended";
+  return org.isActive ? "active" : "inactive";
+}
+
+type LeanOrg = Pick<IOrganization, "_id" | "name" | "kind" | "isActive" | "isPrimary" | "external" | "accessUntil" | "blockedAt" | "contact" | "createdAt">;
+
+const ACCOUNT_FIELDS = "name kind isActive isPrimary external accessUntil blockedAt contact createdAt";
+
+/** Conta com os números que a lista mostra. */
+function accountJson(org: LeanOrg, info: { users: number; courtesies: ICourtesy[]; charges: ICharge[] }, today = todayBR()) {
+  const courtesy = info.courtesies.find((item) => courtesyState(item, today) === "active");
+  const overdue = info.charges.filter((charge) => chargeState(charge, today) === "overdue");
+  const open = info.charges.filter((charge) => chargeState(charge, today) === "open");
+  return {
+    _id: String(org._id),
+    name: org.name,
+    kind: org.kind === "pessoal" ? "pessoal" : "empresa",
+    isActive: org.isActive,
+    isPrimary: Boolean(org.isPrimary),
+    external: Boolean(org.external),
+    contact: { name: org.contact?.name || "", email: org.contact?.email || "", phone: org.contact?.phone || "" },
+    createdAt: org.createdAt,
+    users: info.users,
+    state: accountState(org),
+    courtesy: courtesy ? { endsAt: courtesy.endsAt } : null,
+    overdue: { count: overdue.length, cents: sumCents(overdue) },
+    open: { count: open.length, cents: sumCents(open) },
+  };
+}
+
+/** GET /backoffice/accounts — todas as contas, com pessoas, cortesia e cobranças. */
 export const listAccounts = handle(async (_req, res) => {
-  const [orgs, users] = await Promise.all([
-    Organization.find().sort({ name: 1 }).select("name isActive isPrimary external accessUntil").lean(),
+  const [orgs, users, courtesies, charges] = await Promise.all([
+    Organization.find().sort({ name: 1 }).select(ACCOUNT_FIELDS).lean(),
     User.aggregate<{ _id: Types.ObjectId; count: number }>([{ $unwind: "$memberships" }, { $group: { _id: "$memberships.orgId", count: { $sum: 1 } } }]),
+    Courtesy.find({ revokedAt: null }).lean(),
+    Charge.find({ status: "open", accountId: { $ne: null } }).lean(),
   ]);
   const counts = new Map(users.map((row) => [String(row._id), row.count]));
+  const of = <T extends { accountId?: unknown }>(list: T[], id: unknown) => list.filter((item) => String(item.accountId) === String(id));
+  const today = todayBR();
   res.json({
-    data: orgs.map((org) => ({
-      _id: String(org._id),
-      name: org.name,
-      isActive: org.isActive,
-      isPrimary: Boolean(org.isPrimary),
-      external: Boolean(org.external),
-      users: counts.get(String(org._id)) || 0,
-    })),
+    data: orgs.map((org) => accountJson(org, { users: counts.get(String(org._id)) || 0, courtesies: of(courtesies, org._id), charges: of(charges, org._id) }, today)),
   });
+});
+
+async function findAccount(req: Request) {
+  const org = isValidObjectId(req.params.id) ? await Organization.findById(req.params.id) : null;
+  if (!org) throw new Fail(404, "Conta não encontrada.");
+  return org;
+}
+
+/** GET /backoffice/accounts/:id — ficha: pessoas, cobranças e cortesias. */
+export const getAccount = handle(async (req, res) => {
+  const org = await findAccount(req);
+  const [users, courtesies, charges] = await Promise.all([
+    User.find({ "memberships.orgId": org._id }).sort({ createdAt: 1 }).select("name email isActive isSuperAdmin memberships.orgId memberships.role lastSeenAt createdAt").lean(),
+    Courtesy.find({ accountId: org._id }).sort({ createdAt: -1 }).lean(),
+    Charge.find({ accountId: org._id }).sort({ dueDate: -1, number: -1 }).lean(),
+  ]);
+  const today = todayBR();
+  res.json({
+    data: {
+      ...accountJson(org.toObject() as unknown as LeanOrg, { users: users.length, courtesies, charges }, today),
+      people: users.map((user) => {
+        const role = (user.memberships || []).find((item) => String(item.orgId) === String(org._id))?.role || "seller";
+        return {
+          _id: String(user._id),
+          name: user.name,
+          email: user.email,
+          role: BUILTIN_ROLE_NAMES[role] || role,
+          isActive: user.isActive !== false,
+          lastSeenAt: user.lastSeenAt || null,
+          canInvite: canInvite(user, Boolean(org.external)),
+        };
+      }),
+      charges: charges.map((charge) => chargeJson(charge, today)),
+      courtesies: courtesies.map((item) => courtesyJson(item, today)),
+      receivedCents: sumCents(charges.filter((charge) => charge.status === "paid")),
+    },
+  });
+});
+
+interface NewAccount {
+  name: string;
+  kind: "empresa" | "pessoal";
+  contact: { name: string; email: string; phone: string };
+}
+
+/** Dados de uma conta nova, conferidos antes de gravar qualquer coisa. */
+async function newAccountFrom(body: Record<string, unknown>): Promise<NewAccount> {
+  const input: NewAccount = {
+    name: text(body.accountName, 120),
+    kind: body.kind === "pessoal" ? "pessoal" : "empresa",
+    contact: { name: text(body.contactName, 120), email: text(body.contactEmail, 200).toLowerCase(), phone: text(body.contactPhone, 30) },
+  };
+  if (!input.name) throw new Fail(400, "Informe o nome da conta.");
+  if (!input.contact.name) throw new Fail(400, "Informe o nome do responsável.");
+  if (!EMAIL.test(input.contact.email)) throw new Fail(400, "Informe um e-mail válido.");
+  const existing = await User.findOne({ email: input.contact.email }).select("isActive").lean();
+  if (existing?.isActive === false) throw new Fail(409, "Este e-mail é de um usuário bloqueado.");
+  const same = await Organization.exists({ name: { $regex: `^${escapeRegex(input.name)}$`, $options: "i" } });
+  if (same) throw new Fail(409, "Já existe uma conta com este nome.");
+  return input;
+}
+
+/** Cria a conta isolada das empresas da casa e o responsável como administrador. `invite` = link para criar a senha. */
+async function openAccount(req: Request, input: NewAccount) {
+  const org = await createOrganization({ name: input.name, kind: input.kind });
+  await Organization.updateOne({ _id: org._id }, { $set: { external: true, contact: input.contact } });
+  const existing = await User.findOne({ email: input.contact.email }).select("_id").lean();
+  if (existing) {
+    // Já usa o sistema: ganha a conta nova e continua com a senha que tem.
+    await User.updateOne({ _id: existing._id }, { $push: { memberships: adminMembership(org._id) } });
+    return { orgId: org._id, invite: "" };
+  }
+  const user = await User.create({
+    name: input.contact.name,
+    email: input.contact.email,
+    password: crypto.randomBytes(24).toString("base64url"),
+    role: "seller",
+    memberships: [adminMembership(org._id)],
+  });
+  return { orgId: org._id, invite: await inviteLink(req, user._id) };
+}
+
+/**
+ * POST /backoffice/accounts { accountName, contactName, contactEmail, contactPhone?, kind?, sendInvite?, billing }
+ * billing: "paid" { amountCents, dueDate, months } | "courtesy" { endsAt?, blockOnEnd?, reason? } | "none"
+ */
+export const createAccount = handle(async (req, res) => {
+  const body = req.body || {};
+  const input = await newAccountFrom(body);
+  const today = todayBR();
+  // Tudo conferido antes: um erro na cobrança não pode deixar a conta criada pela metade.
+  const paid =
+    body.billing === "paid"
+      ? await chargeFields({ customerName: input.name, customerEmail: input.contact.email, description: text(body.description, 300) || "Assinatura do Noma", amountCents: body.amountCents, dueDate: body.dueDate }, false)
+      : null;
+  const months = paid ? chargeMonths(body.months) : 0;
+  const endsAt = body.billing === "courtesy" ? courtesyEnd(body.endsAt, today) : "";
+
+  const { orgId, invite } = await openAccount(req, input);
+  if (paid) await insertCharges(req, { ...paid, accountId: orgId }, months);
+  if (body.billing === "courtesy") {
+    const courtesy = await Courtesy.create({
+      accountId: orgId,
+      accountName: input.name,
+      contactName: input.contact.name,
+      contactEmail: input.contact.email,
+      startsAt: today,
+      endsAt,
+      blockOnEnd: body.blockOnEnd === true,
+      reason: text(body.reason, 500),
+      newAccount: true,
+      createdBy: req.backoffice!.email,
+    });
+    await applyAccess(courtesy);
+  }
+  let emailed = false;
+  if (invite && body.sendInvite === true && emailConfigured()) {
+    emailed = await mailInvite({ contactEmail: input.contact.email, contactName: input.contact.name, accountName: input.name, endsAt }, invite)
+      .then(() => true)
+      .catch((error) => (console.error("[backoffice:convite]", error), false));
+  }
+  await log(req, `Criou a conta ${input.name}${paid ? ` (${months === 1 ? "1 cobrança" : `${months} mensalidades`} de ${money(paid.amountCents!)})` : body.billing === "courtesy" ? " (cortesia)" : ""}`);
+  res.status(201).json({ data: { _id: String(orgId), invite, emailed } });
+});
+
+/** PATCH /backoffice/accounts/:id { name?, contactName?, contactEmail?, contactPhone?, block? } */
+export const updateAccount = handle(async (req, res) => {
+  const org = await findAccount(req);
+  const body = req.body || {};
+  if (typeof body.block === "boolean") {
+    if (body.block && org.isPrimary) throw new Fail(400, "A empresa principal da Noma não pode ser bloqueada.");
+    org.blockedAt = body.block ? org.blockedAt || new Date() : null;
+    await org.save();
+    await log(req, `${body.block ? "Bloqueou" : "Liberou"} a conta ${org.name}`);
+  } else {
+    if (body.name !== undefined) {
+      const name = text(body.name, 120);
+      if (!name) throw new Fail(400, "Informe o nome da conta.");
+      org.name = name;
+    }
+    const email = body.contactEmail === undefined ? org.contact?.email || "" : text(body.contactEmail, 200).toLowerCase();
+    if (email && !EMAIL.test(email)) throw new Fail(400, "E-mail do responsável inválido.");
+    org.set("contact", {
+      name: body.contactName === undefined ? org.contact?.name || "" : text(body.contactName, 120),
+      email,
+      phone: body.contactPhone === undefined ? org.contact?.phone || "" : text(body.contactPhone, 30),
+    });
+    await org.save();
+    await Courtesy.updateMany({ accountId: org._id }, { $set: { accountName: org.name } });
+    await log(req, `Editou a conta ${org.name}`);
+  }
+  res.json({ data: { _id: String(org._id) } });
+});
+
+/** Só quem nasceu numa conta externa e nunca entrou: o link de convite troca a senha. */
+function canInvite(user: { lastSeenAt?: Date | null; isSuperAdmin?: boolean; isActive?: boolean; memberships?: unknown[] }, external: boolean) {
+  return external && !user.lastSeenAt && !user.isSuperAdmin && user.isActive !== false && user.memberships?.length === 1;
+}
+
+/** POST /backoffice/accounts/:id/users/:userId/invite — novo link para quem ainda não criou a senha. */
+export const invitePerson = handle(async (req, res) => {
+  const org = await findAccount(req);
+  const user = isValidObjectId(req.params.userId)
+    ? await User.findOne({ _id: req.params.userId, "memberships.orgId": org._id }).select("name email lastSeenAt isSuperAdmin isActive memberships").lean()
+    : null;
+  if (!user) throw new Fail(404, "Pessoa não encontrada nesta conta.");
+  if (!canInvite(user, Boolean(org.external))) throw new Fail(409, "Esta pessoa já usa o sistema. Ela pode usar “Esqueci a senha” no login.");
+  const invite = await inviteLink(req, user._id);
+  await log(req, `Gerou um novo convite para ${user.email}`);
+  res.json({ data: { invite } });
 });
 
 /* ---------- Cobranças ---------- */
@@ -174,23 +374,19 @@ async function chargeFields(body: Record<string, unknown>, partial: boolean) {
   return fields;
 }
 
-/** GET /backoffice/charges */
-export const listCharges = handle(async (_req, res) => {
-  const charges = await Charge.find().sort({ dueDate: -1, number: -1 }).limit(5000).lean();
-  const today = todayBR();
-  res.json({ data: charges.map((charge) => chargeJson(charge, today)) });
-});
-
-/** POST /backoffice/charges { customerName, customerEmail, description, amountCents, dueDate, accountId?, notes?, months? } */
-export const createCharges = handle(async (req, res) => {
-  const fields = await chargeFields(req.body || {}, false);
-  const months = req.body?.months === undefined ? 1 : Number(req.body.months);
+function chargeMonths(value: unknown) {
+  const months = value === undefined ? 1 : Number(value);
   if (!Number.isInteger(months) || months < 1 || months > 36) throw new Fail(400, "Gere de 1 a 36 mensalidades por vez.");
+  return months;
+}
+
+/** Grava a cobrança (ou as mensalidades, uma por mês no mesmo dia). */
+async function insertCharges(req: Request, fields: Partial<ICharge>, months: number) {
   // Reserva os números de uma vez: duas pessoas gerando juntas não repetem.
   const counter = await BackofficeSettings.findOneAndUpdate({ key: "main" }, { $inc: { lastChargeNumber: months } }, { upsert: true, returnDocument: "after" }).lean();
   const first = counter!.lastChargeNumber - months + 1;
   const groupId = months > 1 ? crypto.randomUUID() : "";
-  const created = await Charge.insertMany(
+  return Charge.insertMany(
     Array.from({ length: months }, (_, index) => ({
       ...fields,
       dueDate: addMonths(fields.dueDate!, index),
@@ -202,7 +398,21 @@ export const createCharges = handle(async (req, res) => {
       createdBy: req.backoffice!.email,
     })),
   );
-  await log(req, `Gerou ${months === 1 ? "a cobrança" : `${months} mensalidades de`} ${money(fields.amountCents!)} para ${fields.customerName}`);
+}
+
+/** GET /backoffice/charges */
+export const listCharges = handle(async (_req, res) => {
+  const charges = await Charge.find().sort({ dueDate: -1, number: -1 }).limit(5000).lean();
+  const today = todayBR();
+  res.json({ data: charges.map((charge) => chargeJson(charge, today)) });
+});
+
+/** POST /backoffice/charges { customerName, customerEmail, description, amountCents, dueDate, accountId?, notes?, months? } */
+export const createCharges = handle(async (req, res) => {
+  const fields = await chargeFields(req.body || {}, false);
+  const months = chargeMonths(req.body?.months);
+  const created = await insertCharges(req, fields, months);
+  await log(req, `Gerou ${months === 1 ? "a cobrança" : `${months} mensalidades`} de ${money(fields.amountCents!)} para ${fields.customerName}`);
   res.status(201).json({ data: created.map((charge) => chargeJson(charge.toObject() as ICharge)) });
 });
 
@@ -353,32 +563,10 @@ export const createCourtesy = handle(async (req, res) => {
     if (current.some((item) => courtesyState(item) === "active")) throw new Fail(409, "Esta conta já tem uma cortesia ativa. Edite a que existe.");
     saved = (await Courtesy.create({ ...common, accountId: org._id, accountName: org.name })).toObject() as ICourtesy;
   } else {
-    const accountName = text(body.accountName, 120);
-    const contactName = text(body.contactName, 120);
-    const contactEmail = text(body.contactEmail, 200).toLowerCase();
-    if (!accountName) throw new Fail(400, "Informe o nome da conta.");
-    if (!contactName) throw new Fail(400, "Informe o nome do responsável.");
-    if (!EMAIL.test(contactEmail)) throw new Fail(400, "Informe um e-mail válido.");
-    const existing = await User.findOne({ email: contactEmail }).select("isActive").lean();
-    if (existing && existing.isActive === false) throw new Fail(409, "Este e-mail é de um usuário bloqueado.");
-    const org = await createOrganization({ name: accountName, kind: body.kind === "pessoal" ? "pessoal" : "empresa" });
-    await Organization.updateOne({ _id: org._id }, { $set: { external: true } });
-    let userId = existing?._id as Types.ObjectId | undefined;
-    if (existing) {
-      // Já usa o sistema: ganha a conta nova e continua com a senha que tem.
-      await User.updateOne({ _id: existing._id }, { $push: { memberships: adminMembership(org._id) } });
-    } else {
-      const user = await User.create({
-        name: contactName,
-        email: contactEmail,
-        password: crypto.randomBytes(24).toString("base64url"),
-        role: "seller",
-        memberships: [adminMembership(org._id)],
-      });
-      userId = user._id;
-      invite = await inviteLink(req, userId);
-    }
-    saved = (await Courtesy.create({ ...common, accountId: org._id, accountName, contactName, contactEmail, newAccount: true })).toObject() as ICourtesy;
+    const input = await newAccountFrom(body);
+    const opened = await openAccount(req, input);
+    invite = opened.invite;
+    saved = (await Courtesy.create({ ...common, accountId: opened.orgId, accountName: input.name, contactName: input.contact.name, contactEmail: input.contact.email, newAccount: true })).toObject() as ICourtesy;
     if (invite && body.sendInvite === true && emailConfigured()) {
       emailed = await mailInvite(saved, invite).then(() => true).catch((error) => (console.error("[backoffice:convite]", error), false));
     }
