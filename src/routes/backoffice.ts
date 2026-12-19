@@ -22,6 +22,8 @@ area.get("/accounts", backoffice.listAccounts);
 area.post("/accounts", backoffice.createAccount);
 area.get("/accounts/:id", backoffice.getAccount);
 area.patch("/accounts/:id", backoffice.updateAccount);
+area.post("/accounts/:id/users", backoffice.addPerson);
+area.delete("/accounts/:id/users/:userId", backoffice.removePerson);
 area.post("/accounts/:id/users/:userId/invite", backoffice.invitePerson);
 area.get("/charges", backoffice.listCharges);
 area.post("/charges", backoffice.createCharges);

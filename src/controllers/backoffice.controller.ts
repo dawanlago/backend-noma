@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import type { NextFunction, Request, Response } from "express";
 import { isValidObjectId, Types } from "mongoose";
-import { accessEnded, BUILTIN_ROLE_NAMES } from "../lib/access";
+import { accessEnded, BUILTIN_ROLE_NAMES, defaultAccess } from "../lib/access";
 import {
   addDays,
   addMonths,
@@ -19,7 +19,7 @@ import {
   todayBR,
 } from "../lib/backoffice";
 import { emailConfigured, sendMail } from "../lib/email";
-import { adminMembership, createOrganization } from "../lib/organizations";
+import { createOrganization } from "../lib/organizations";
 import { clientIp, createRateLimiter, isScriptToken, newScriptToken } from "../lib/scriptShare";
 import {
   BackofficeLog,
@@ -33,6 +33,7 @@ import {
 } from "../models/Backoffice";
 import Organization, { type IOrganization } from "../models/Organization";
 import User from "../models/User";
+import type { UserRole } from "../types";
 import { appUrl, hashToken } from "./auth.controller";
 
 /** Erro com status, para as validações ficarem em linha. */
@@ -186,6 +187,7 @@ export const getAccount = handle(async (req, res) => {
           isActive: user.isActive !== false,
           lastSeenAt: user.lastSeenAt || null,
           canInvite: canInvite(user, Boolean(org.external)),
+          canRemove: Boolean(org.external) && (user.memberships || []).length > 1,
         };
       }),
       charges: charges.map((charge) => chargeJson(charge, today)),
@@ -222,20 +224,28 @@ async function newAccountFrom(body: Record<string, unknown>): Promise<NewAccount
 async function openAccount(req: Request, input: NewAccount) {
   const org = await createOrganization({ name: input.name, kind: input.kind });
   await Organization.updateOne({ _id: org._id }, { $set: { external: true, contact: input.contact } });
-  const existing = await User.findOne({ email: input.contact.email }).select("_id").lean();
+  return { orgId: org._id, invite: (await grantAccess(req, org._id, input.contact)).invite };
+}
+
+/**
+ * Põe a pessoa na conta. Quem já usa o Noma (inclusive na equipe de outra conta) continua com o mesmo
+ * login e passa a trocar de conta pelo nome da empresa no topo; quem é novo recebe um link para criar a senha.
+ */
+async function grantAccess(req: Request, orgId: Types.ObjectId, person: { name: string; email: string }, role: UserRole = "admin") {
+  const membership = { orgId, role, access: defaultAccess(role) };
+  const existing = await User.findOne({ email: person.email }).select("_id").lean();
   if (existing) {
-    // Já usa o sistema: ganha a conta nova e continua com a senha que tem.
-    await User.updateOne({ _id: existing._id }, { $push: { memberships: adminMembership(org._id) } });
-    return { orgId: org._id, invite: "" };
+    const { modifiedCount } = await User.updateOne({ _id: existing._id, "memberships.orgId": { $ne: orgId } }, { $push: { memberships: membership } });
+    return { userId: existing._id, invite: "", added: modifiedCount > 0 };
   }
   const user = await User.create({
-    name: input.contact.name,
-    email: input.contact.email,
+    name: person.name,
+    email: person.email,
     password: crypto.randomBytes(24).toString("base64url"),
     role: "seller",
-    memberships: [adminMembership(org._id)],
+    memberships: [membership],
   });
-  return { orgId: org._id, invite: await inviteLink(req, user._id) };
+  return { userId: user._id, invite: await inviteLink(req, user._id), added: true };
 }
 
 /**
@@ -314,6 +324,48 @@ export const updateAccount = handle(async (req, res) => {
 function canInvite(user: { lastSeenAt?: Date | null; isSuperAdmin?: boolean; isActive?: boolean; memberships?: unknown[] }, external: boolean) {
   return external && !user.lastSeenAt && !user.isSuperAdmin && user.isActive !== false && user.memberships?.length === 1;
 }
+
+/** Só contas de clientes: nas empresas da Noma, a equipe é cuidada em Usuários, dentro do sistema. */
+async function findClientAccount(req: Request) {
+  const org = await findAccount(req);
+  if (!org.external) throw new Fail(400, "Nas empresas da Noma, as pessoas são adicionadas em Usuários e acessos, dentro do sistema.");
+  return org;
+}
+
+/** POST /backoffice/accounts/:id/users { name, email, role?, sendInvite? } — dá acesso à conta (quem já usa o Noma mantém o login). */
+export const addPerson = handle(async (req, res) => {
+  const org = await findClientAccount(req);
+  const body = req.body || {};
+  const email = text(body.email, 200).toLowerCase();
+  if (!EMAIL.test(email)) throw new Fail(400, "Informe um e-mail válido.");
+  const role: UserRole = body.role === "manager" || body.role === "seller" ? body.role : "admin";
+  const existing = await User.findOne({ email }).select("name isActive").lean();
+  if (existing?.isActive === false) throw new Fail(409, "Este e-mail é de um usuário bloqueado.");
+  const name = existing?.name || text(body.name, 120);
+  if (!name) throw new Fail(400, "Esta pessoa ainda não usa o Noma: informe o nome dela.");
+  const { invite, added } = await grantAccess(req, org._id, { name, email }, role);
+  if (!added) throw new Fail(409, "Esta pessoa já tem acesso a esta conta.");
+  let emailed = false;
+  if (invite && body.sendInvite === true && emailConfigured()) {
+    emailed = await mailInvite({ contactEmail: email, contactName: name, accountName: org.name, endsAt: "" }, invite)
+      .then(() => true)
+      .catch((error) => (console.error("[backoffice:convite]", error), false));
+  }
+  await log(req, `Deu acesso à conta ${org.name} para ${email}`);
+  res.status(201).json({ data: { name, invite, emailed } });
+});
+
+/** DELETE /backoffice/accounts/:id/users/:userId — tira o acesso a esta conta (o login e as outras contas continuam). */
+export const removePerson = handle(async (req, res) => {
+  const org = await findClientAccount(req);
+  const user = isValidObjectId(req.params.userId) ? await User.findOne({ _id: req.params.userId, "memberships.orgId": org._id }).select("email").lean() : null;
+  if (!user) throw new Fail(404, "Pessoa não encontrada nesta conta.");
+  // Ninguém fica sem conta nenhuma por aqui: para isso existe o bloqueio da conta.
+  const { modifiedCount } = await User.updateOne({ _id: user._id, "memberships.1": { $exists: true } }, { $pull: { memberships: { orgId: org._id } } });
+  if (!modifiedCount) throw new Fail(409, "Esta é a única conta desta pessoa. Para tirar o acesso, bloqueie a conta.");
+  await log(req, `Tirou o acesso de ${user.email} à conta ${org.name}`);
+  res.json({ data: { ok: true } });
+});
 
 /** POST /backoffice/accounts/:id/users/:userId/invite — novo link para quem ainda não criou a senha. */
 export const invitePerson = handle(async (req, res) => {
