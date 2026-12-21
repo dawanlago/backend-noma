@@ -2,6 +2,7 @@ import { Schema, models, model, type Document, type Model, type Types } from "mo
 import { tenantPlugin } from "../lib/tenant";
 import { DURATION_UNITS, PROJECT_KINDS, computeEndDate, type DurationUnit, type ProjectKind } from "../lib/projectDuration";
 import { RECURRENCES, type Recurrence } from "../lib/projectBoard";
+import type { FinishNotice } from "../lib/finishNotice";
 import { FileEntrySchema, type IFileEntry } from "./fileEntry";
 import { STORED_SECTIONS, type ProjectSection } from "../lib/projectMemberAccess";
 
@@ -89,6 +90,8 @@ export interface IProject extends Document {
   cover: string;
   /** Destino do cartão ao finalizar: "" = perguntar, "stay" = fica na etapa, ou o id de uma etapa. */
   finishPhaseId: string;
+  /** Quem avisar ao concluir uma demanda e por onde (lib/finishNotice); sem valor = aviso padrão. */
+  finishNotice?: FinishNotice;
   orgId?: Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
@@ -153,6 +156,7 @@ const ProjectSchema = new Schema<IProject>(
       default: [],
     },
     cover: { type: String, trim: true, default: "", maxlength: 2000 },
+    finishNotice: { type: Schema.Types.Mixed },
     finishPhaseId: { type: String, trim: true, default: "", maxlength: 24 },
   },
   { timestamps: true },

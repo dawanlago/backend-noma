@@ -208,7 +208,7 @@ export async function orderCards(req: Request, res: Response, next: NextFunction
 
 /**
  * POST /projects/board/archive { ids, archived } — arquiva (ou desarquiva) cartões do quadro.
- * Só cartões que estão na etapa de entrega podem ser arquivados ("Arquivar mês" manda os do mês).
+ * Vale para qualquer quadro que a pessoa enxerga, em qualquer etapa ("Arquivar mês" manda os do mês).
  */
 export async function archiveCards(req: Request, res: Response, next: NextFunction) {
   try {
@@ -218,12 +218,7 @@ export async function archiveCards(req: Request, res: Response, next: NextFuncti
       return;
     }
     const archived = req.body?.archived !== false;
-    const board = await loadBoard();
-    const projects = await Project.find({ _id: { $in: ids }, ...projectScope(req) }).select("status boardStageId").lean();
-    const done = board.stages.find((stage) => stage.done);
-    const allowed = projects
-      .filter((project) => !archived || (done && resolveStageId(project, board.stages) === String(done._id)))
-      .map((project) => project._id);
+    const allowed = (await Project.find({ _id: { $in: ids }, ...projectScope(req) }).select("_id").lean()).map((project) => project._id);
     if (allowed.length) {
       await Project.updateMany({ _id: { $in: allowed } }, archived ? { $set: { archivedAt: new Date() } } : { $unset: { archivedAt: 1 } });
     }
@@ -245,13 +240,14 @@ export async function demandOverview(req: Request, res: Response, next: NextFunc
       return;
     }
     const since = new Date(Date.now() - 14 * 86400000);
-    const projects = await Project.find({ status: { $ne: "cancelado" } }).select("name clientName status").lean();
+    const projects = await Project.find({ status: { $ne: "cancelado" } }).select("name clientName status archivedAt").lean();
     const projectById = new Map(projects.map((project) => [String(project._id), project]));
     const tasks = await Task.find({
       projectId: { $in: projects.map((project) => project._id) },
       isTemplate: { $ne: true },
       hiddenFromProjectBoard: { $ne: true },
-      $or: [{ done: { $ne: true } }, { doneAt: { $gte: since } }],
+      // Quadro arquivado: só as entregas recentes; o que ficou em aberto sai da visão geral.
+      $or: [{ done: { $ne: true }, projectId: { $in: projects.filter((project) => !project.archivedAt).map((project) => project._id) } }, { done: true, doneAt: { $gte: since } }],
     })
       .select("-comments -files -attachments -customFields -notes -history")
       .sort({ dueDate: 1, createdAt: 1 })

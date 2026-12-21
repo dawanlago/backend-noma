@@ -44,7 +44,7 @@ async function scanOrg(orgId: string, now: number, types: Set<string>, staleDays
       .limit(LIMIT)
       .lean();
     const projects = new Map(
-      (await Project.find({ _id: { $in: [...new Set(tasks.map((task) => String(task.projectId)))] } }).select("name ownerId supervisorId memberIds").lean()).map((project) => [String(project._id), project]),
+      (await Project.find({ _id: { $in: [...new Set(tasks.map((task) => String(task.projectId)))] }, archivedAt: { $exists: false } }).select("name ownerId supervisorId memberIds").lean()).map((project) => [String(project._id), project]),
     );
     for (const task of tasks) {
       const project = projects.get(String(task.projectId));

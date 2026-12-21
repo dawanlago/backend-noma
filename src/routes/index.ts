@@ -1,3 +1,4 @@
+import { getFinishOptions, listCompletionSpaces } from "../controllers/finishOptions.controller";
 import { Router } from "express";
 import { Form, FormInvite, Label, NPSInvite, Product, ProposalLink } from "../models";
 import { publicOrg } from "../middlewares/publicOrg";
@@ -398,6 +399,8 @@ router.post("/settings/weekly-report/test", settingsAccess, testWeeklyReport);
 router.get("/scheduling/bookings", agendaAccess, listBookings);
 router.post("/scheduling/bookings/:id/cancel", agendaAccess, cancelBooking);
 
+router.get("/completion-spaces", listCompletionSpaces);
+router.get("/finish-options", getFinishOptions);
 router.get("/tasks", listTasks);
 router.post("/tasks", createTask);
 router.get("/tasks/:id", getTask);

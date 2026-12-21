@@ -108,6 +108,9 @@ export interface ITask extends Document {
   finalUrl: string;
   /** Atividade ligada a um projeto que NÃO aparece no quadro do projeto (colunas, progresso e visão geral). */
   hiddenFromProjectBoard: boolean;
+  /** Espaço que recebe "✅ fulano concluiu..." desta atividade (vazio = o do projeto; `completionSpaceOff` = não publicar). */
+  completionSpaceId?: Types.ObjectId;
+  completionSpaceOff: boolean;
   /** Pedido de alteração aberto (sai quando a demanda é concluída). */
   changeRequestOpen: boolean;
   changeRequestAt?: Date;
@@ -182,6 +185,8 @@ const TaskSchema = new Schema<ITask>(
     briefingUrl: { type: String, trim: true, default: "" },
     finalUrl: { type: String, trim: true, default: "" },
     hiddenFromProjectBoard: { type: Boolean, default: false },
+    completionSpaceId: { type: Schema.Types.ObjectId, ref: "NoteSpace" },
+    completionSpaceOff: { type: Boolean, default: false },
     changeRequestOpen: { type: Boolean, default: false },
     changeRequestAt: { type: Date },
     history: {

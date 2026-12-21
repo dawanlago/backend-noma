@@ -5,7 +5,7 @@ import Task, { type ITask } from "../models/Task";
 import Project from "../models/Project";
 import User from "../models/User";
 import { notify } from "../lib/notifications";
-import { onDemandCompleted } from "../lib/demandCompletion";
+import { applyCompletionSpace, onDemandCompleted } from "../lib/demandCompletion";
 import { demandSnapshot, emitChangeRequest, emitDemandChanges } from "../lib/alerts/events";
 import { projectScope } from "../lib/projectAccess";
 import { recordScope } from "../lib/ownership";
@@ -89,6 +89,7 @@ async function applyBody(req: Request, task: ITask, body: Record<string, unknown
   if (body.assigneeIds !== undefined) task.assigneeIds = normalizeAssignees(body.assigneeIds, task.ownerId);
   else if (task.isModified("ownerId")) task.assigneeIds = task.assigneeIds.filter((id) => String(id) !== String(task.ownerId));
   applyDemandFields(task, body);
+  await applyCompletionSpace(req, task, body.completionSpace);
   // "Mostrar no CRM de projetos": desligado, a atividade fica só nas Atividades (fora do quadro do projeto).
   if (typeof body.hiddenFromProjectBoard === "boolean") task.hiddenFromProjectBoard = body.hiddenFromProjectBoard;
   // Etapa: só entre as etapas do projeto da demanda.

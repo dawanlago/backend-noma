@@ -27,7 +27,8 @@ import { clampPercent, countTasks, progressFromCounts, type TaskCounts } from ".
 import { isRecurrence, sanitizeComplexity } from "../lib/projectBoard";
 import { currentOrgId } from "../lib/tenant";
 import { TOOL_MODULES } from "../types";
-import { onDemandCompleted } from "../lib/demandCompletion";
+import { applyCompletionSpace, onDemandCompleted } from "../lib/demandCompletion";
+import { sanitizeFinishNotice } from "../lib/finishNotice";
 import { demandSnapshot, emitDemandChanges } from "../lib/alerts/events";
 import { orgPeopleFilter } from "../lib/orgPeople";
 
@@ -187,6 +188,8 @@ export async function applyBody(req: Request, project: IProject, input: Record<s
   else if (clientChanged) project.clientName = await clientNameFor(project.contactId, project.companyId);
   const phases = sanitizePhases(body.phases, project.phases);
   if (phases) project.set("phases", phases);
+  // Quem avisar ao concluir: null volta ao aviso padrão.
+  if (body.finishNotice !== undefined) project.set("finishNotice", sanitizeFinishNotice(body.finishNotice) || undefined);
   if (body.cover !== undefined) project.cover = safeCover(body.cover);
   // Destino ao finalizar: "stay" ou uma etapa do quadro (etapa apagada volta a perguntar).
   if (body.finishPhaseId !== undefined || phases) {
@@ -538,6 +541,7 @@ async function applyTaskBody(req: Request, task: ITask, project: IProject, body:
     task.set("labelIds", sanitizeLabelIds(body.labelIds, known).map((id) => new Types.ObjectId(id)));
   }
   applyDemandFields(task, body);
+  await applyCompletionSpace(req, task, body.completionSpace);
 }
 
 /** Demanda que o usuário enxerga (num projeto do alcance dele) para servir de modelo. */
