@@ -48,6 +48,8 @@ export interface IUser extends Document {
     /** Demandas concluídas nos projetos que acompanha. */
     demandCompleted: boolean;
   };
+  /** Meu painel → Acesso rápido: atalhos da pessoa em cada empresa. */
+  shortcuts?: { orgId: Types.ObjectId; items: { label: string; href: string }[] }[];
   /** Último resumo diário enviado (YYYY-MM-DD). */
   lastDigestDate?: string;
   /** Redefinição de senha: hash do código enviado por e-mail e validade. */
@@ -105,6 +107,18 @@ const UserSchema = new Schema<IUser>(
       spaceChat: { type: Boolean, default: true },
       mentions: { type: Boolean, default: true },
       demandCompleted: { type: Boolean, default: true },
+    },
+    shortcuts: {
+      type: [
+        new Schema(
+          {
+            orgId: { type: Schema.Types.ObjectId, ref: "Organization", required: true },
+            items: { type: [new Schema({ label: { type: String, trim: true }, href: { type: String, trim: true } }, { _id: false })], default: [] },
+          },
+          { _id: false },
+        ),
+      ],
+      default: undefined,
     },
     lastDigestDate: { type: String, default: "" },
     lastSeenAt: { type: Date, default: null },

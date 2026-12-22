@@ -770,7 +770,7 @@ export async function listLinkableDocuments(req: Request, res: Response, next: N
       res.status(404).json({ error: "Ferramenta não encontrada." });
       return;
     }
-    const docs = await ToolDocument.find({ tool, ...linkableDocScope(req, tool) }).select("title updatedAt data.leadId data.client.clientName").sort({ updatedAt: -1 }).limit(300).lean();
+    const docs = await ToolDocument.find({ tool, isTemplate: { $ne: true }, ...linkableDocScope(req, tool) }).select("title updatedAt data.leadId data.client.clientName").sort({ updatedAt: -1 }).limit(300).lean();
     res.json({
       data: docs.map((doc) => {
         const data = (doc.data || {}) as { leadId?: string; client?: { clientName?: string } };

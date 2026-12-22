@@ -4,6 +4,7 @@ import { Types } from "mongoose";
 const findArea = vi.fn();
 const findScript = vi.fn();
 const findDelivery = vi.fn();
+const newerDelivery = vi.fn(async (..._args: unknown[]): Promise<unknown> => null);
 const findApproval = vi.fn();
 const cardStageNow = vi.fn();
 const decideCard = vi.fn();
@@ -12,7 +13,7 @@ vi.mock("../models/ClientArea", () => ({
   ClientApproval: { findOne: (...args: unknown[]) => findApproval(...args) },
   ClientArea: { findOne: (...args: unknown[]) => findArea(...args), updateOne: vi.fn() },
   ClientScript: { findOne: (...args: unknown[]) => findScript(...args), find: vi.fn(async () => []) },
-  ClientDelivery: { findOne: (...args: unknown[]) => findDelivery(...args) },
+  ClientDelivery: { findOne: (...args: unknown[]) => findDelivery(...args), exists: (...args: unknown[]) => newerDelivery(...args) },
   ClientRecording: { findOne: vi.fn() },
   ClientMeeting: { findOne: vi.fn() },
   ClientMessage: { create: vi.fn() },
@@ -220,5 +221,16 @@ describe("área do cliente: aprovações pelo cartão", () => {
     await approvePublicDelivery(req({ id: String(new Types.ObjectId()) }, {}, "POST"), res as never, vi.fn());
     expect(res.statusCode).toBe(200);
     expect(decideCard).toHaveBeenCalledWith(expect.anything(), taskId, "stage-revisao", "approve", expect.any(String));
+  });
+
+  it("versão anterior não aceita aprovação quando já existe uma mais nova", async () => {
+    const save = vi.fn();
+    findDelivery.mockResolvedValueOnce({ status: "revisar", comments: [], taskId: new Types.ObjectId(), title: "Vídeo 1", version: 1, save });
+    newerDelivery.mockResolvedValueOnce({ _id: new Types.ObjectId() });
+    const res = mockRes();
+    res.locals.clientArea = { _id: new Types.ObjectId(), name: "Clínica" };
+    await approvePublicDelivery(req({ id: String(new Types.ObjectId()) }, {}, "POST"), res as never, vi.fn());
+    expect(res.statusCode).toBe(409);
+    expect(save).not.toHaveBeenCalled();
   });
 });

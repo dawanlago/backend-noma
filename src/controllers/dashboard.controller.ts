@@ -38,7 +38,7 @@ export async function getDashboard(req: Request, res: Response, next: NextFuncti
             .lean()
         : Promise.resolve([]),
       ToolDocument.aggregate<{ _id: string; count: number }>([
-        { $match: scope },
+        { $match: { ...scope, isTemplate: { $ne: true } } },
         { $group: { _id: "$tool", count: { $sum: 1 } } },
       ]),
       // A prévia do checklist mostra só as atividades de quem está logado.

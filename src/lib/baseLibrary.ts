@@ -6,7 +6,8 @@ import { isValidObjectId } from "mongoose";
  * chega do formulário, custo mensal e reconhecimento de links (YouTube, Instagram...).
  */
 
-export const WORK_TOOL_STATUSES = ["active", "cancelled"] as const;
+/** active = assinada; wishlist = ainda não assinada (guardada para consulta); cancelled = cancelada. */
+export const WORK_TOOL_STATUSES = ["active", "wishlist", "cancelled"] as const;
 export type WorkToolStatus = (typeof WORK_TOOL_STATUSES)[number];
 
 export const REFERENCE_TYPES = ["video", "image", "script", "audio", "site"] as const;
@@ -74,6 +75,8 @@ export function looksLikePassword(value: string): boolean {
 
 export interface WorkToolInput {
   name: string;
+  /** Para que serve (texto curto). */
+  purpose: string;
   category: string;
   url: string;
   account: string;
@@ -97,6 +100,7 @@ export function sanitizeWorkTool(body: unknown, partial = false): Result<Partial
     if (!name) return { error: "Informe o nome da ferramenta." };
     data.name = name;
   }
+  if (has("purpose")) data.purpose = text(input.purpose, 600);
   if (has("category")) data.category = text(input.category, 80);
   if (has("url")) {
     const url = normalizeUrl(input.url);
@@ -135,9 +139,9 @@ export function sanitizeWorkTool(body: unknown, partial = false): Result<Partial
   return { data };
 }
 
-/** Custo mensal das ferramentas ativas. */
+/** Custo mensal das ferramentas assinadas (não assinadas e canceladas ficam de fora). */
 export function monthlyTotal(tools: { status?: string; monthlyCost?: number }[]): number {
-  const total = tools.reduce((sum, tool) => (tool.status === "cancelled" ? sum : sum + (Number(tool.monthlyCost) || 0)), 0);
+  const total = tools.reduce((sum, tool) => ((tool.status || "active") === "active" ? sum + (Number(tool.monthlyCost) || 0) : sum), 0);
   return Math.round(total * 100) / 100;
 }
 

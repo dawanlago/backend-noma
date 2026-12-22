@@ -17,7 +17,7 @@ function notFound(res: Response, label: string) {
 
 // ---------- Ferramentas de uso ----------
 
-/** GET /work-tools — lista + custo mensal das ativas. */
+/** GET /work-tools — lista + custo mensal das assinadas. */
 export async function listWorkTools(_req: Request, res: Response, next: NextFunction) {
   try {
     const data = await WorkTool.find().sort({ status: 1, name: 1 }).lean();
@@ -25,7 +25,8 @@ export async function listWorkTools(_req: Request, res: Response, next: NextFunc
       data,
       summary: {
         monthlyTotal: monthlyTotal(data),
-        active: data.filter((tool) => tool.status !== "cancelled").length,
+        active: data.filter((tool) => (tool.status || "active") === "active").length,
+        wishlist: data.filter((tool) => tool.status === "wishlist").length,
         cancelled: data.filter((tool) => tool.status === "cancelled").length,
       },
     });

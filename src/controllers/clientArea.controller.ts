@@ -302,6 +302,11 @@ async function openDelivery(req: Request, res: Response) {
     notFound(res, "Vídeo");
     return null;
   }
+  // Versão mais nova do mesmo vídeo: a anterior fica só para consulta.
+  if (delivery.taskId && (await ClientDelivery.exists({ areaId: delivery.areaId, taskId: delivery.taskId, version: { $gt: delivery.version } }))) {
+    res.status(409).json({ error: "Já existe uma versão mais nova deste vídeo. Responda nela." });
+    return null;
+  }
   return delivery;
 }
 

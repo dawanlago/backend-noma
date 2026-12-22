@@ -33,6 +33,7 @@ import {
   saveBoard,
   updateCardTemplate,
 } from "../controllers/projectBoard.controller";
+import { deliveryReport } from "../controllers/deliveryReport.controller";
 import { projectFiles } from "../controllers/entryFiles.controller";
 import { getOverviewColumns, orderProjectTasks, saveOverviewColumns, setOverviewColumnCards } from "../controllers/projectOverview.controller";
 import { importDemands, listImportTemplates, readDemandSheet } from "../controllers/projectImport.controller";
@@ -68,6 +69,8 @@ privateRouter.post("/projects/board/order", access, orderCards);
 privateRouter.post("/projects/board/archive", access, archiveCards);
 // Visão geral: demandas de todos os projetos (admins e quem vê todos os projetos).
 privateRouter.get("/projects/demands/overview", access, demandOverview);
+// Dashboard de entregas: total, atraso e alterações, por cliente e projeto.
+privateRouter.get("/projects/deliveries/report", access, deliveryReport);
 // Colunas (etapas) personalizáveis da visão geral.
 privateRouter.get("/projects/overview/columns", access, getOverviewColumns);
 privateRouter.put("/projects/overview/columns", access, saveOverviewColumns);

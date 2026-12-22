@@ -38,7 +38,7 @@ async function ownedProposal(req: Request, res: Response) {
   }
   useModuleScope(req, TOOL_MODULES.proposal);
   const doc = isValidObjectId(req.params.id)
-    ? await ToolDocument.findOne({ _id: req.params.id, tool: "proposal", ...recordScope(req) }).select("_id ownerId").lean()
+    ? await ToolDocument.findOne({ _id: req.params.id, tool: "proposal", isTemplate: { $ne: true }, ...recordScope(req) }).select("_id ownerId").lean()
     : null;
   if (!doc) {
     res.status(404).json({ error: "Proposta não encontrada." });

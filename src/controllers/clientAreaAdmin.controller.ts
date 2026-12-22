@@ -86,6 +86,7 @@ export async function listClientAreas(_req: Request, res: Response, next: NextFu
           id: String(area._id),
           name: area.name,
           sigla: area.sigla,
+          cover: area.cover || "",
           token: area.token,
           isActive: area.isActive,
           contact: area.contactId ? { id: String(area.contactId), name: names.contacts.get(String(area.contactId))?.name || "" } : null,
@@ -254,6 +255,27 @@ export async function updateClientArea(req: Request, res: Response, next: NextFu
     if ("companyId" in body) area.companyId = oid(body.companyId);
     if (oids(body.projectIds)) area.projectIds = oids(body.projectIds)!;
     if (oids(body.hiddenTaskIds, 2000)) area.hiddenTaskIds = oids(body.hiddenTaskIds, 2000)!;
+    if ("cover" in body) {
+      const cover = cleanUrl(body.cover);
+      if (body.cover && !/^https:/i.test(cover)) {
+        res.status(400).json({ error: "Imagem de capa inválida." });
+        return;
+      }
+      area.cover = cover;
+    }
+    for (const key of ["startDate", "deliveryDate"] as const) {
+      if (!(key in body)) continue;
+      const value = str(body[key], 10) || "";
+      if (value && !DATE_RE.test(value)) {
+        res.status(400).json({ error: "Data inválida." });
+        return;
+      }
+      area[key] = value;
+    }
+    if (area.startDate && area.deliveryDate && area.deliveryDate < area.startDate) {
+      res.status(400).json({ error: "A entrega precisa ser depois do início." });
+      return;
+    }
     if (typeof body.isActive === "boolean") area.isActive = body.isActive;
     if ("videoStages" in body) {
       const existing = (await areaStages(area)).map((item) => item.id);

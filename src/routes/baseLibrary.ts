@@ -10,6 +10,7 @@ import {
   updateReference,
   updateWorkTool,
 } from "../controllers/baseLibrary.controller";
+import { createEquipment, deleteEquipment, listEquipment, updateEquipment } from "../controllers/equipment.controller";
 
 /** Base de dados operacional: ferramentas de uso e banco de referências (módulo "base"). */
 export const privateRouter = Router();
@@ -24,3 +25,8 @@ privateRouter.get("/references", access, listReferences);
 privateRouter.post("/references", access, createReference);
 privateRouter.patch("/references/:id", access, updateReference);
 privateRouter.delete("/references/:id", access, deleteReference);
+
+privateRouter.get("/equipment", access, listEquipment);
+privateRouter.post("/equipment", access, createEquipment);
+privateRouter.patch("/equipment/:id", access, updateEquipment);
+privateRouter.delete("/equipment/:id", access, deleteEquipment);

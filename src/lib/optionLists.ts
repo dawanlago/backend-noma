@@ -60,6 +60,23 @@ export const OPTION_LIST_DEFAULTS: Record<string, DefaultOption[]> = {
   ],
   // Ferramentas de uso (Base de dados operacional).
   toolCategory: labels(["Edição", "Captação", "Design", "Gestão", "IA", "Armazenamento", "Outros"]),
+  // Inventário de equipamentos.
+  equipmentCategory: labels([
+    "Câmeras",
+    "Drones",
+    "Lentes",
+    "Áudio",
+    "Luz",
+    "Suporte",
+    "Grip e elétrica",
+    "Acessórios",
+    "Monitoramento",
+    "Energia",
+    "Mídia e armazenamento",
+    "Cabos",
+    "Produção",
+    "Outros",
+  ]),
   supplierCategory: labels([
     "Editor(a) de vídeo",
     "Filmmaker",

@@ -164,3 +164,29 @@ describe("visão geral dos projetos no painel", () => {
     expect(projectOverviewCounts([], opts)).toEqual({ late: 0, thisWeek: 0, inProgress: 0, inChange: 0, delivered: 0 });
   });
 });
+
+describe("acesso rápido e meta do mês", () => {
+  it("aceita páginas do sistema e links; descarta o resto", async () => {
+    const { sanitizeShortcuts } = await import("./myDashboard");
+    expect(
+      sanitizeShortcuts([
+        { label: "CRM", href: "/crm" },
+        { label: "Repetido", href: "/crm" },
+        { label: "Drive", href: "drive.google.com/x" },
+        { label: "Ruim", href: "javascript:alert(1)" },
+        { label: "Outro site", href: "//mal.com" },
+        { label: "", href: "/agenda" },
+      ]),
+    ).toEqual([
+      { label: "CRM", href: "/crm" },
+      { label: "Drive", href: "https://drive.google.com/x" },
+    ]);
+  });
+
+  it("calcula quanto falta para a meta", async () => {
+    const { goalProgress } = await import("./myDashboard");
+    expect(goalProgress(7500, 10000)).toEqual({ received: 7500, goal: 10000, pct: 75, missing: 2500 });
+    expect(goalProgress(500, 0)).toMatchObject({ pct: null, missing: 0 });
+    expect(goalProgress(12000, 10000)).toMatchObject({ pct: 120, missing: 0 });
+  });
+});

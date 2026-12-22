@@ -9,10 +9,12 @@ import {
   daysSince,
   doneWithin,
   executionPct,
+  goalProgress,
   monthBounds,
   openDueWithin,
   parseDashRange,
   projectOverviewCounts,
+  sanitizeShortcuts,
   splitWithOthers,
   trend,
 } from "../lib/myDashboard";
@@ -21,7 +23,12 @@ import { seesAllProjects } from "../lib/projectAccess";
 import { memberFilter } from "../lib/taskAccess";
 import { labelKey } from "../lib/taskLabels";
 import { addDays, dayKey, dayStart, entryDuration, overlapSec, rangeBounds, MAX_ENTRY_SEC } from "../lib/timeTracking";
+import { entryTotal } from "../lib/lateCharge";
+import { ownerScopeFor } from "../lib/ownership";
+import { hasModule } from "../lib/permissions";
+import FinanceEntry from "../models/FinanceEntry";
 import Lead from "../models/Lead";
+import MonthlyGoal from "../models/MonthlyGoal";
 import Project from "../models/Project";
 import Task from "../models/Task";
 import TaskLabel from "../models/TaskLabel";
@@ -134,6 +141,80 @@ async function projectsOverview(req: Request, target: IUser, self: boolean, peri
 }
 
 /**
+ * Resumo do mês no painel: recebido, meta e os próximos lançamentos em aberto. Só no próprio painel e
+ * para quem tem o Financeiro, com o mesmo alcance (e a mesma meta) da tela Financeiro.
+ */
+async function financeSummary(req: Request, self: boolean, today: string) {
+  if (!self || !hasModule(req.user!, "financeiro")) return null;
+  const month = today.slice(0, 7);
+  const scope = ownerScopeFor(req, "financeiro");
+  const [received, goal, upcoming] = await Promise.all([
+    FinanceEntry.find({ ...scope, type: "income", status: "received", date: { $gte: `${month}-01`, $lte: `${month}-31` } })
+      .select("value interest cardFee lateCharge")
+      .lean(),
+    MonthlyGoal.findOne({ ownerId: req.user!._id, month, cashbox: "" }).lean(),
+    FinanceEntry.find({ ...scope, status: { $in: ["pending", "planned"] }, date: { $gte: `${month}-01` } })
+      .select("type description client date value interest cardFee lateCharge")
+      .sort({ date: 1 })
+      .limit(5)
+      .lean(),
+  ]);
+  return {
+    month,
+    ...goalProgress(received.reduce((sum, entry) => sum + entryTotal(entry), 0), goal?.value || 0),
+    upcoming: upcoming.map((entry) => ({
+      _id: String(entry._id),
+      type: entry.type,
+      title: entry.client || entry.description,
+      date: entry.date,
+      value: entryTotal(entry),
+      late: entry.date < today,
+    })),
+  };
+}
+
+/** Próximas tarefas: atrasadas primeiro, depois as de hoje em diante (as sem prazo ficam de fora). */
+async function upcomingTasks(userId: Types.ObjectId, today: string) {
+  const tasks = await Task.find({ ...memberFilter(userId), done: { $ne: true }, isTemplate: { $ne: true }, dueDate: { $gte: addDays(today, -60) } })
+    .select("title type dueDate time projectId leadId")
+    .sort({ dueDate: 1, time: 1 })
+    .limit(200)
+    .lean();
+  const late = tasks.filter((task) => task.dueDate! < today);
+  const next = tasks.filter((task) => task.dueDate! >= today);
+  // Atrasadas ocupam no máximo metade da lista, para sobrar espaço para o que vem pela frente.
+  const shown = [...late.slice(-Math.max(4, 8 - next.length)), ...next].slice(0, 8);
+  return {
+    late: late.length,
+    items: shown.map((task) => ({
+      _id: String(task._id),
+      title: task.title,
+      type: task.type || "",
+      dueDate: task.dueDate,
+      time: task.time || "",
+      late: task.dueDate! < today,
+      projectId: task.projectId ? String(task.projectId) : undefined,
+      leadId: task.leadId ? String(task.leadId) : undefined,
+    })),
+  };
+}
+
+const shortcutsOf = (user: Pick<IUser, "shortcuts">, orgId: string) => (user.shortcuts || []).find((item) => String(item.orgId) === orgId)?.items.map(({ label, href }) => ({ label, href })) || null;
+
+/** PUT /me/shortcuts { items: [{ label, href }] } — acesso rápido da pessoa nesta empresa. */
+export async function saveMyShortcuts(req: Request, res: Response, next: NextFunction) {
+  try {
+    const orgId = req.access!.org._id;
+    const items = sanitizeShortcuts(req.body?.items);
+    const others = ((await User.findById(req.user!._id).select("shortcuts").lean())?.shortcuts || []).filter((item) => String(item.orgId) !== String(orgId));
+    await User.updateOne({ _id: req.user!._id }, { $set: { shortcuts: [...others, { orgId, items }] } });
+    res.json({ data: items });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * GET /me/dashboard?userId=&range=week|month
  * Painel individual: perfil, indicadores do período (com o período anterior equivalente),
  * produtividade da semana, registros de tempo recentes, divisão do tempo, projetos e CRM.
@@ -160,7 +241,7 @@ export async function getMyDashboard(req: Request, res: Response, next: NextFunc
 
     const memberTaskIds = await Task.distinct("projectId", { ...memberFilter(userId), projectId: { $exists: true, $ne: null } });
 
-    const [roleName, entries, recent, tasks, projects, leads, members, overview] = await Promise.all([
+    const [roleName, entries, recent, tasks, projects, leads, members, overview, finance, upcoming] = await Promise.all([
       roleNameIn(target, orgId),
       TimeEntry.find({ userId, ...touching(earliest, latest) }).lean(),
       TimeEntry.find({ userId }).sort({ startedAt: -1 }).limit(8).lean(),
@@ -183,6 +264,8 @@ export async function getMyDashboard(req: Request, res: Response, next: NextFunc
         ? User.find({ isActive: true, ...inOrg(orgId) }).select("name avatarUrl").sort({ name: 1 }).lean()
         : Promise.resolve(null),
       projectsOverview(req, target, self, period),
+      financeSummary(req, self, dayKey(now)),
+      upcomingTasks(userId, dayKey(now)),
     ]);
 
     // Tempo
@@ -337,6 +420,10 @@ export async function getMyDashboard(req: Request, res: Response, next: NextFunc
           doneCount: doneProjects.length,
         },
         projectsOverview: overview,
+        finance,
+        upcoming,
+        /** null: ainda não personalizou (a tela mostra os sugeridos). */
+        shortcuts: self ? shortcutsOf(target, orgId) : null,
         crm,
       },
     });

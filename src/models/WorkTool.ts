@@ -7,6 +7,7 @@ export interface IWorkTool extends Document {
   _id: Types.ObjectId;
   ownerId: Types.ObjectId;
   name: string;
+  purpose: string;
   /** Lista de opções `toolCategory`. */
   category: string;
   url: string;
@@ -33,6 +34,7 @@ const WorkToolSchema = new Schema<IWorkTool>(
   {
     ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     name: { type: String, required: true, trim: true },
+    purpose: { type: String, trim: true, default: "" },
     category: { type: String, trim: true, default: "" },
     url: { type: String, trim: true, default: "" },
     account: { type: String, trim: true, default: "" },

@@ -261,7 +261,7 @@ function proposalValue(data: Record<string, unknown>) {
 }
 
 async function buscarPropostas(req: Request, input: Input) {
-  const filter: Record<string, unknown> = { ...ownerScopeFor(req, "propostas"), tool: "proposal" };
+  const filter: Record<string, unknown> = { ...ownerScopeFor(req, "propostas"), tool: "proposal", isTemplate: { $ne: true } };
   const busca = text(input, "texto");
   if (busca) {
     const regex = new RegExp(escapeRegex(busca), "i");

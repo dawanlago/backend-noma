@@ -274,6 +274,12 @@ export async function buildSnapshot(area: IClientArea, { internal }: Snapshot) {
   });
 
   /* Entregas */
+  // Com versão mais nova do mesmo vídeo, a anterior não espera mais resposta do cliente.
+  const newest = new Map<string, number>();
+  deliveries.forEach((item) => {
+    if (item.taskId) newest.set(String(item.taskId), Math.max(newest.get(String(item.taskId)) || 0, item.version));
+  });
+  const superseded = (item: { taskId?: unknown; version: number }) => Boolean(item.taskId) && item.version < (newest.get(String(item.taskId)) || 0);
   const deliveryList = deliveries.map((delivery) => ({
     id: String(delivery._id),
     taskId: delivery.taskId ? String(delivery.taskId) : null,
@@ -284,9 +290,10 @@ export async function buildSnapshot(area: IClientArea, { internal }: Snapshot) {
     downloadUrl: delivery.status === "aprovado" || internal ? delivery.downloadUrl : "",
     hasDownload: Boolean(delivery.downloadUrl),
     status: delivery.status,
-    canComment: deliveryOpen(delivery.status),
-    canRequestChanges: canRequestDeliveryChanges(delivery),
-    canApprove: deliveryOpen(delivery.status),
+    superseded: superseded(delivery),
+    canComment: deliveryOpen(delivery.status) && !superseded(delivery),
+    canRequestChanges: canRequestDeliveryChanges(delivery) && !superseded(delivery),
+    canApprove: deliveryOpen(delivery.status) && !superseded(delivery),
     comments: [...delivery.comments]
       .sort((a, b) => a.seconds - b.seconds)
       .map((comment) => ({ id: String(comment._id), seconds: comment.seconds, text: comment.text, at: iso(comment.at) })),
@@ -417,7 +424,7 @@ export async function buildSnapshot(area: IClientArea, { internal }: Snapshot) {
       action: "Confirmar",
     });
   }
-  for (const delivery of deliveryList.filter((item) => item.status === "revisar")) {
+  for (const delivery of deliveryList.filter((item) => item.canApprove)) {
     attention.push({ kind: "delivery", id: delivery.id, title: `Revisar o vídeo ${delivery.title}`, subtitle: `Versão ${delivery.version}`, action: "Assistir" });
   }
   for (const approval of approvalList.filter((item) => item.canDecide)) {
@@ -464,6 +471,9 @@ export async function buildSnapshot(area: IClientArea, { internal }: Snapshot) {
       id: String(area._id),
       name: area.name,
       sigla: area.sigla,
+      cover: area.cover || "",
+      startDate: area.startDate || "",
+      deliveryDate: area.deliveryDate || "",
       plan: area.plan,
       teamContacts: area.teamContacts.map((contact) => ({ id: String(contact._id), role: contact.role, name: contact.name, phone: contact.phone, email: contact.email })),
       materials: area.materials.map((material) => ({

@@ -176,3 +176,42 @@ export function projectOverviewCounts(
   }
   return counts;
 }
+
+/* ---------- Acesso rápido e resumo do mês ---------- */
+
+export interface Shortcut {
+  label: string;
+  href: string;
+}
+
+/** Atalhos da pessoa: página do sistema ("/crm") ou link https. O que não for um dos dois é descartado. */
+export function sanitizeShortcuts(value: unknown): Shortcut[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const items: Shortcut[] = [];
+  for (const raw of value) {
+    const item = (raw || {}) as Record<string, unknown>;
+    const label = typeof item.label === "string" ? item.label.trim().slice(0, 40) : "";
+    let href = typeof item.href === "string" ? item.href.trim().slice(0, 1000) : "";
+    const local = href.startsWith("/");
+    if (local && /^\/[/\\]/.test(href)) continue;
+    if (!local) {
+      try {
+        const url = new URL(/^[a-z][a-z0-9+.-]*:/i.test(href) ? href : `https://${href}`);
+        href = (url.protocol === "https:" || url.protocol === "http:") && url.hostname.includes(".") ? url.toString() : "";
+      } catch {
+        href = "";
+      }
+    }
+    if (!label || !href || seen.has(href)) continue;
+    seen.add(href);
+    items.push({ label, href });
+  }
+  return items.slice(0, 16);
+}
+
+/** Recebido x meta do mês. Sem meta: `pct` null. */
+export function goalProgress(received: number, goal: number) {
+  const cents = (value: number) => Math.round(value * 100) / 100;
+  return { received: cents(received), goal: cents(goal), pct: goal > 0 ? Math.round((received / goal) * 100) : null, missing: cents(Math.max(0, goal - received)) };
+}

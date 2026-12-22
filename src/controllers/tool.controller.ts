@@ -8,6 +8,7 @@ import { currentOrgId } from "../lib/tenant";
 import { notify } from "../lib/notifications";
 import User from "../models/User";
 import { TOOL_MODULES, type ToolKey } from "../types";
+import { cleanTemplateData, proposalPreview, PROPOSAL_LIST_FIELDS } from "../lib/proposalTemplates";
 import { removeProposalShare, shareSummaries } from "./proposalLink.controller";
 import { removeScriptShare, scriptListMeta } from "./scriptLink.controller";
 
@@ -43,8 +44,11 @@ export async function listToolDocuments(req: Request, res: Response, next: NextF
     const scope = ownerScope(req);
     // Roteiros: os da pessoa e os que compartilharam com ela.
     const reach = tool === "script" && recordScope(req).ownerId ? withShared(scope, req.user!._id) : scope;
-    const docs = await ToolDocument.find({ tool, ...reach, ...byBriefing })
-      .select(tool === "script" ? SCRIPT_LIST_FIELDS : "-data")
+    // Modelos de proposta (?templates=1) são da equipe toda; a lista normal não mostra modelos.
+    const templates = tool === "proposal" && req.query.templates === "1";
+    const kind = tool === "proposal" ? { isTemplate: templates ? true : { $ne: true } } : {};
+    const docs = await ToolDocument.find({ tool, ...(templates ? {} : reach), ...byBriefing, ...kind })
+      .select(tool === "script" ? SCRIPT_LIST_FIELDS : tool === "proposal" ? PROPOSAL_LIST_FIELDS : "-data")
       .sort({ updatedAt: -1 })
       .lean();
     const withNames = await withOwnerNames(docs);
@@ -67,7 +71,15 @@ export async function listToolDocuments(req: Request, res: Response, next: NextF
     }
     // Propostas levam o resumo do link público (selo "Visto há…").
     const shares = await shareSummaries(docs.map((doc) => doc._id));
-    res.json({ data: withNames.map((doc) => ({ ...doc, share: shares.get(String(doc._id)) || null })) });
+    const mine = recordScope(req).ownerId;
+    res.json({
+      data: withNames.map(({ data, ...doc }) => ({
+        ...doc,
+        preview: proposalPreview(data),
+        canEdit: !mine || String(doc.ownerId) === String(req.user!._id),
+        share: shares.get(String(doc._id)) || null,
+      })),
+    });
   } catch (error) {
     next(error);
   }
@@ -148,16 +160,21 @@ export async function duplicateToolDocument(req: Request, res: Response, next: N
     const source =
       tool === "script"
         ? (await findScript(req, String(req.params.id)))?.doc.toObject()
-        : await ToolDocument.findOne({ _id: req.params.id, tool, ...recordScope(req) }).lean();
+        : // Modelo de proposta: qualquer pessoa com acesso a propostas pode usar.
+          await ToolDocument.findOne({ _id: req.params.id, tool, ...(tool === "proposal" ? { $or: [recordScope(req), { isTemplate: true }] } : recordScope(req)) }).lean();
     if (!source) {
       res.status(404).json({ error: "Documento não encontrado." });
       return;
     }
+    // { asTemplate: true, title }: guarda como modelo, sem os dados do cliente. Copiar um modelo cria uma proposta normal.
+    const asTemplate = tool === "proposal" && req.body?.asTemplate === true;
+    const title = typeof req.body?.title === "string" ? req.body.title.trim().slice(0, 160) : "";
     const doc = await ToolDocument.create({
       tool,
       ownerId: req.user!._id,
-      title: `${source.title} (cópia)`,
-      data: source.data,
+      title: title || (asTemplate || source.isTemplate ? source.title : `${source.title} (cópia)`),
+      data: asTemplate ? cleanTemplateData(source.data) : source.data,
+      ...(asTemplate ? { isTemplate: true } : {}),
     });
     res.status(201).json({ data: doc.toJSON() });
   } catch (error) {

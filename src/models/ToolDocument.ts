@@ -11,6 +11,8 @@ export interface IToolDocument extends Document {
   data: Record<string, unknown>;
   /** Pessoas da empresa com acesso a este documento (roteiros): ver ou editar. */
   sharedWith: { userId: Types.ObjectId; level: "view" | "edit" }[];
+  /** Modelo de proposta: fica na aba Modelos, visível para a equipe, e não conta como proposta. */
+  isTemplate?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -21,6 +23,7 @@ const ToolDocumentSchema = new Schema<IToolDocument>(
     tool: { type: String, enum: ["proposal", "contract", "budget", "briefing", "script"], required: true },
     title: { type: String, trim: true, default: "Sem título" },
     data: { type: Schema.Types.Mixed, default: {} },
+    isTemplate: { type: Boolean, default: false },
     sharedWith: {
       type: [
         new Schema(

@@ -46,6 +46,12 @@ describe("base: ferramentas de uso", () => {
     expect(sanitizeWorkTool({ renewalDate: null }, true).data).toEqual({ renewalDate: "" });
   });
 
+  it("guarda para que serve e a ferramenta ainda não assinada, sem somar no custo", () => {
+    const result = sanitizeWorkTool({ name: "Frame.io", status: "wishlist", purpose: "  Revisão de vídeo ", monthlyCost: 75 });
+    expect(result.data).toMatchObject({ status: "wishlist", purpose: "Revisão de vídeo", monthlyCost: 75 });
+    expect(monthlyTotal([{ status: "wishlist", monthlyCost: 75 }, { monthlyCost: 10 }])).toBe(10);
+  });
+
   it("soma só as ferramentas ativas", () => {
     expect(monthlyTotal([{ status: "active", monthlyCost: 10.1 }, { status: "cancelled", monthlyCost: 99 }, { status: "active", monthlyCost: 0.2 }])).toBe(10.3);
     expect(monthlyTotal([])).toBe(0);

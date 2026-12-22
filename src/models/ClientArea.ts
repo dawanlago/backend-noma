@@ -85,6 +85,10 @@ export interface IClientArea extends Document {
   /** Etapas dos vídeos/entregas (vazio = padrão, criado na primeira leitura). */
   videoStages: Types.DocumentArray<IClientVideoStage & Types.Subdocument>;
   videoCards: IClientVideoCard[];
+  /** Capa do portal (imagem) e datas do trabalho: início e entrega (AAAA-MM-DD). */
+  cover?: string;
+  startDate?: string;
+  deliveryDate?: string;
   /** Observações internas: nunca vão para o link do cliente. */
   internalNotes: string;
   lastVisitAt?: Date;
@@ -171,6 +175,9 @@ const ClientAreaSchema = new Schema<IClientArea>(
       ],
       default: [],
     },
+    cover: { type: String, trim: true, default: "", maxlength: 2048 },
+    startDate: { type: String, default: "" },
+    deliveryDate: { type: String, default: "" },
     internalNotes: { type: String, default: "", maxlength: 20000 },
     lastVisitAt: { type: Date },
   },
